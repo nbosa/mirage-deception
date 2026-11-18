@@ -11,6 +11,13 @@
     "id": {"type": "string", "minLength": 1},
     "name": {"type": "string", "minLength": 1},
     "summary": {"type": "string"},
+    "narrative": {"type": "string"},
+    "hosts": {"type": "array", "items": {"type": "string"}},
+    "persona": {"type": "object"},
+    "reward": {
+      "type": "object",
+      "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
+    },
     "p_success_default": {"type": "number", "minimum": 0, "maximum": 1},
     "goals": {
       "type": "object",

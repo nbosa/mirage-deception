@@ -36,6 +36,12 @@ class Theme:
     id: str
     name: str
     summary: str
+    narrative: str
+    hosts: tuple[str, ...]
+    persona_company: str
+    persona_locale: str
+    persona_user: str
+    reward_categories: tuple[tuple[str, float], ...]
     p_success_default: float
     goals: dict[str, float]
     models: tuple[ModelLure, ...]
@@ -121,11 +127,21 @@ def parse_theme(document: object) -> Theme:
                 siblings=siblings,
             )
         )
+    persona = document.get("persona") if isinstance(document.get("persona"), dict) else {}
+    reward_raw = document.get("reward") if isinstance(document.get("reward"), dict) else {}
+    reward = tuple((str(key), float(value)) for key, value in reward_raw.items())
+    hosts_raw = document.get("hosts") if isinstance(document.get("hosts"), list) else []
     return Theme(
         schema_version=str(document["schema_version"]),
         id=str(document["id"]),
         name=str(document["name"]),
         summary=str(document.get("summary", "")),
+        narrative=str(document.get("narrative", "")),
+        hosts=tuple(str(item) for item in hosts_raw),
+        persona_company=str(persona.get("company", "")),
+        persona_locale=str(persona.get("locale", "")),
+        persona_user=str(persona.get("user", "mlops")),
+        reward_categories=reward,
         p_success_default=p_default,
         goals=goals,
         models=tuple(models),

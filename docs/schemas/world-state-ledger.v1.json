@@ -20,6 +20,7 @@
         "disclosure",
         "prompt",
         "rate_window",
+        "shell_state",
         "session"
       ]
     },

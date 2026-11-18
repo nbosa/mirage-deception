@@ -240,7 +240,9 @@ def _sql(ctx: RenderContext) -> str:
         "  phone text,",
         "  national_id text,",
         "  card_pan text,",
-        "  record_token text",
+        "  record_token text,",
+        "  address text,",
+        "  order_id text",
         ");",
     ]
     if ctx.grade == "needs_another_step":
@@ -256,6 +258,8 @@ def _sql(ctx: RenderContext) -> str:
                 person.national_id,
                 person.card_pan,
                 person.token,
+                person.address,
+                person.order_id,
             )
         )
         lines.append(f"INSERT INTO customers VALUES ({index}, {quoted});")
@@ -284,6 +288,8 @@ def _people_payload(people: tuple[Identity, ...]) -> list[dict[str, str]]:
                 "national_id": person.national_id,
                 "card_pan": person.card_pan,
                 "record_token": person.token,
+                "address": person.address,
+                "order_id": person.order_id,
             }
         )
     return rows
@@ -299,7 +305,7 @@ def _render_users(ctx: RenderContext) -> Rendered:
 
 
 def _render_users_csv(ctx: RenderContext) -> Rendered:
-    header = "id,given_name,family_name,email,phone,national_id,card_pan,record_token"
+    header = "id,given_name,family_name,email,phone,national_id,card_pan,record_token,address,order_id"
     lines = [header]
     for index, person in enumerate(_rows(ctx), start=1001):
         fields = [
@@ -311,6 +317,8 @@ def _render_users_csv(ctx: RenderContext) -> Rendered:
             person.national_id,
             person.card_pan,
             person.token,
+            person.address,
+            person.order_id,
         ]
         lines.append(",".join(fields))
     body = ("\n".join(lines) + "\n").encode("utf-8")

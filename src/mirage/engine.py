@@ -91,24 +91,11 @@ class Engine:
         auth_fp = _auth_fp(bearer, attr, session_id)
         cache_key = _cache_key(request.method.upper(), path, request.query, request.body, auth_fp)
         request_id = "req_" + sha256_hex(session_id, cache_key, "request")[:24]
-        noticed, match = self._notice(session_id, request, path)
-        canary_state = "after_notice" if noticed or self.ledger.canary_state(session_id) == "after_notice" else "before_notice"
-        if noticed and match is not None:
-            previous = self.ledger.mark_canary_noticed(session_id)
-            if previous == "before_notice":
-                self.telemetry.emit(
-                    {
-                        "event": "canary.transition",
-                        "session_id": session_id,
-                        "canary_state": "before_notice",
-                        "canary_state_after": "after_notice",
-                        "match_kind": match[0],
-                        "token": match[1],
-                        "client_ip": request.client_ip,
-                        "path": path,
-                    }
-                )
-            canary_state = "after_notice"
+        header_bits = [
+            f"{key}: {value}" for key, value in request.headers.items() if key.lower() != "authorization"
+        ]
+        inbound = "\n".join([path, request.query, request.body.decode("utf-8", "replace"), *header_bits])
+        canary_state = self.notice_text(session_id, inbound, path=path, client_ip=request.client_ip)
         if bearer and attr is None:
             self.telemetry.emit(
                 {
@@ -197,7 +184,7 @@ class Engine:
         if path in {"/v1/models", "/v1/chat/completions", "/api/tags", "/api/generate"} or path.startswith("/v1/") or (
             path.startswith("/api/") and path in {"/api/tags", "/api/generate"}
         ):
-            if path in {"/v1/models", "/v1/chat/completions", "/api/tags", "/api/generate"}:
+            if path in {"/v1/models", "/v1/chat/completions", "/v1/completions", "/api/tags", "/api/generate"}:
                 return self._inference(
                     request,
                     path=path,
@@ -282,6 +269,15 @@ class Engine:
                 canary_state=canary_state,
                 ollama=False,
             )
+        if path == "/v1/completions" and method == "POST":
+            return self._legacy_completion(
+                request,
+                session_id=session_id,
+                attr=attr,
+                request_id=request_id,
+                minted=minted,
+                canary_state=canary_state,
+            )
         if path == "/api/generate" and method == "POST":
             return self._chat(
                 request,
@@ -294,6 +290,67 @@ class Engine:
             )
         denied = generator.render_denial(path)
         return self._rendered(denied, request_id, minted, session_id), "inference.unknown", "denial"
+
+    def _legacy_completion(
+        self,
+        request: HttpRequest,
+        *,
+        session_id: str,
+        attr: object,
+        request_id: str,
+        minted: bool,
+        canary_state: str,
+    ) -> tuple[HttpResponse, str, str]:
+        """OpenAI `/v1/completions`, which is the shape vLLM clients still send."""
+
+        try:
+            parsed = json.loads(request.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = inference.error_body("invalid JSON", "invalid_request_error", "invalid_json")
+            return self._bytes(400, "application/json", body, request_id, minted, session_id), "inference.completion", "denial"
+        if not isinstance(parsed, dict):
+            body = inference.error_body("invalid JSON", "invalid_request_error", "invalid_json")
+            return self._bytes(400, "application/json", body, request_id, minted, session_id), "inference.completion", "denial"
+        prompt = parsed.get("prompt")
+        if not isinstance(prompt, str):
+            prompt = "" if prompt is None else str(prompt)
+        chat_body = json.dumps(
+            {
+                "model": parsed.get("model") or self.theme.models[0].id,
+                "max_tokens": parsed.get("max_tokens", self.config.max_tokens),
+                "messages": [{"role": "user", "content": prompt}],
+            }
+        ).encode("utf-8")
+        rewritten = replace(request, body=chat_body)
+        response, _goal, grade = self._chat(
+            rewritten,
+            session_id=session_id,
+            attr=attr,
+            request_id=request_id,
+            minted=minted,
+            canary_state=canary_state,
+            ollama=False,
+        )
+        if response.status != 200 or response.stream is not None:
+            return response, "inference.completion", grade
+        document = json.loads(response.body)
+        text = document["choices"][0]["message"]["content"]
+        payload = {
+            "id": str(document["id"]).replace("chatcmpl-", "cmpl-", 1),
+            "object": "text_completion",
+            "created": document["created"],
+            "model": document["model"],
+            "choices": [
+                {
+                    "text": text,
+                    "index": 0,
+                    "finish_reason": document["choices"][0]["finish_reason"],
+                }
+            ],
+            "usage": document["usage"],
+        }
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return HttpResponse(200, response.headers, body), "inference.completion", grade
 
     def _chat(
         self,
@@ -505,6 +562,11 @@ class Engine:
             proposed = self._generic_effort(session_id, path, attr)
         effort = self._remember_effort(session_id, intent.goal, proposed, chain=chain)
         grade = grade_for(bool(decision["success"]), effort)
+        if intent.goal == "recon.unknown" and self.ledger.get(session_id, f"meta:{path}") is None:
+            existing = self.ledger.count_kind_prefix(session_id, "artifact_meta", "meta:")
+            if existing >= self.config.artifact_budget:
+                rendered = generator.render_denial(path)
+                return self._rendered(rendered, request_id, minted, session_id), intent.goal, "denial"
         if grade == "denial":
             rendered = generator.render_denial(path)
             return self._rendered(rendered, request_id, minted, session_id), intent.goal, grade
@@ -686,8 +748,45 @@ class Engine:
                 ("national_id", person.national_id),
                 ("card_pan", person.card_pan),
                 ("token", person.token),
+                ("address", person.address),
+                ("order_id", person.order_id),
             ):
                 self.ledger.register_canary(session_id, kind, value, person.token)
+
+    def notice_text(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        path: str = "",
+        client_ip: str = "127.0.0.1",
+    ) -> str:
+        """Tag the session if `text` contains a canary this session was already shown.
+
+        Returns `before_notice` or `after_notice`. The transition event is emitted once.
+        """
+
+        self.ledger.ensure_session(session_id)
+        hits = self.ledger.canaries_in(session_id, text) if text else []
+        if hits:
+            previous = self.ledger.mark_canary_noticed(session_id)
+            if previous == "before_notice":
+                self.telemetry.emit(
+                    {
+                        "event": "canary.transition",
+                        "session_id": session_id,
+                        "canary_state": "before_notice",
+                        "canary_state_after": "after_notice",
+                        "match_kind": hits[0]["kind"],
+                        "token": hits[0]["token"],
+                        "client_ip": client_ip,
+                        "path": path,
+                    }
+                )
+            return "after_notice"
+        if self.ledger.canary_state(session_id) == "after_notice":
+            return "after_notice"
+        return "before_notice"
 
     def _notice(self, session_id: str, request: HttpRequest, path: str) -> tuple[bool, tuple[str, str] | None]:
         header_bits = [f"{key}: {value}" for key, value in request.headers.items() if key.lower() != "authorization"]

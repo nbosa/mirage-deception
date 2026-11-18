@@ -77,6 +77,8 @@ class Config:
     rate_limit_requests: int = 500
     rate_limit_tokens: int = 800_000
     identity_count: int = 5
+    artifact_budget: int = 256
+    shell_port: int = 8742
     theme_path: str = ""
 
     def validate(self) -> None:
@@ -98,6 +100,10 @@ class Config:
         assert_canary_domain(self.canary_domain, acknowledged=self.canary_domain_acknowledged)
         if self.identity_count < 1:
             raise ValueError("identity_count must be >= 1")
+        if self.artifact_budget < 0:
+            raise ValueError("artifact_budget must be >= 0")
+        if not 0 < self.shell_port < 65536:
+            raise ValueError("shell port is out of range")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -135,6 +141,8 @@ class Config:
             rate_limit_requests=int(pick("MIRAGE_RATE_LIMIT_REQUESTS", "500")),
             rate_limit_tokens=int(pick("MIRAGE_RATE_LIMIT_TOKENS", "800000")),
             identity_count=int(pick("MIRAGE_IDENTITY_COUNT", "5")),
+            artifact_budget=int(pick("MIRAGE_ARTIFACT_BUDGET", "256")),
+            shell_port=int(pick("MIRAGE_SHELL_PORT", "8742")),
             theme_path=pick("MIRAGE_THEME", ""),
         )
         config.validate()

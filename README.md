@@ -38,12 +38,39 @@ source .venv/bin/activate
 pip install pytest
 pytest -q
 PYTHONPATH=src python3 -m mirage.selfplay
+```
+
+HTTP gateway, in one terminal:
+
+```bash
 PYTHONPATH=src python3 -m mirage
 ```
 
-The server prints `mirage listening on http://127.0.0.1:8741` and serves only that interface. Stop it with Ctrl-C.
+That prints `mirage listening on http://127.0.0.1:8741` and serves only loopback. Stop it with Ctrl-C.
 
-A short local walk, after the server is up:
+Operator shell, in a second terminal, same working directory so it shares `var/ledger.sqlite`:
+
+```bash
+PYTHONPATH=src python3 -m mirage shell --session demo
+```
+
+Type `cat /.env`, `ls -l /backup`, `curl -s http://127.0.0.1:8741/health`. Output is the shell text. Exit with Ctrl-D.
+
+Lab-agent shell, loopback TCP (not SSH), in a third terminal:
+
+```bash
+PYTHONPATH=src python3 -m mirage listen-shell
+```
+
+That prints `mirage shell listening on 127.0.0.1:8742`. A client drives it by line:
+
+```bash
+printf 'session demo\ncat /.env\nls -l /backup/\n' | nc 127.0.0.1 8742
+```
+
+The first line sets the ledger session. Later lines are commands. `~/.aws/credentials` is the same object as `/.env`'s neighbor `/.aws/credentials` on the HTTP gateway for that session.
+
+A short HTTP walk, after the gateway is up:
 
 ```bash
 curl -sS -H 'X-Mirage-Session: demo' http://127.0.0.1:8741/.env
@@ -56,7 +83,9 @@ curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \
   http://127.0.0.1:8741/admin/models/export
 ```
 
-Repeat any of those URLs. The body is the same.
+Repeat any of those URLs, or `cat` the same path in the shell. The body is the same.
+
+The line listener is not SSH. asyncssh is EPL-2.0 and would add a crypto stack only to carry the same lines. Cowrie is not vendored. See [docs/front-doors.md](docs/front-doors.md).
 
 Purge captured prompts older than the retention window (default 14 days):
 
@@ -82,7 +111,9 @@ Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sib
 | Variable | Default | Role |
 | --- | --- | --- |
 | `MIRAGE_HOST` | `127.0.0.1` | Must be `127.0.0.1` or `::1` |
-| `MIRAGE_PORT` | `8741` | Listen port |
+| `MIRAGE_PORT` | `8741` | HTTP listen port |
+| `MIRAGE_SHELL_PORT` | `8742` | Line-shell listen port |
+| `MIRAGE_ARTIFACT_BUDGET` | `256` | Cap on new unknown-path artifacts per session |
 | `MIRAGE_SEED` | `mirage-local-seed` | Deployment seed. Frozen into the ledger on creation |
 | `MIRAGE_HMAC_SECRET` | a local dev string | Minting secret. Frozen into the ledger. Change it outside a laptop |
 | `MIRAGE_LEDGER` | `var/ledger.sqlite` | World State Ledger |
@@ -107,6 +138,8 @@ Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sib
 - `src/mirage/credentials.py` — mint and attribute
 - `src/mirage/canaries.py` — synthetic identities
 - `src/mirage/telemetry.py` — JSONL and optional OTEL export
+- `src/mirage/shell.py` — fake Linux shell on the ledger
+- `src/mirage/shellfront.py` — stdin shell and the loopback line listener
 - `src/mirage/selfplay.py` — the benign localhost client
 - `docs/` — threat model, rules, schemas, decisions
 

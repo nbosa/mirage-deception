@@ -42,6 +42,8 @@ class Identity:
     national_id: str
     card_pan: str
     token: str
+    address: str
+    order_id: str
 
     def as_dict(self) -> dict[str, str]:
         return asdict(self)
@@ -145,6 +147,7 @@ def build_identities(
         record_id = f"row-{index + 1}"
         lure = f"record.{index + 1}"
         token = mint(secret, session_id, lure, kind="record")
+        slug = "".join(char for char in token.lower() if char.isalnum())[:20]
         local = f"{latin_given}.{latin_family}+{token.lower()}"
         people.append(
             Identity(
@@ -153,11 +156,13 @@ def build_identities(
                 family_name=family,
                 given_name_latin=latin_given,
                 family_name_latin=latin_family,
-                email=f"{local}@{domain}",
+                email=f"{local}@mail-{slug}.{domain}",
                 phone=fictional_phone(rng, used_phones),
                 national_id=failing_thai_id(rng),
                 card_pan=test_pan(rng),
                 token=token,
+                address=f"{100 + index}/1 Soi Tuayang Khwaeng Tuayang Bangkok",
+                order_id=f"order-{1001 + index}",
             )
         )
     return tuple(people)

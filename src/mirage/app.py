@@ -9,6 +9,7 @@ from mirage.config import Config
 from mirage.engine import Engine
 from mirage.httpfront import serve
 from mirage.ledger import Ledger
+from mirage.shellfront import run_stdio, serve_shell
 from mirage.telemetry import Telemetry, build_exporter, retention_cutoff
 from mirage.theme import load_theme
 
@@ -42,8 +43,25 @@ def main(argv: list[str] | None = None) -> int:
         ledger_count, jsonl_count = purge_prompts(config)
         print(f"purged prompts: ledger={ledger_count} jsonl={jsonl_count}")
         return 0
+    if args[:1] == ["shell"]:
+        session = _flag(args, "--session") or "operator"
+        engine = build_app(config)
+        try:
+            return run_stdio(engine, session)
+        finally:
+            engine.ledger.close()
+    if args[:1] == ["listen-shell"]:
+        engine = build_app(config)
+        try:
+            serve_shell(engine, config.host, config.shell_port)
+        finally:
+            engine.ledger.close()
+        return 0
     if args:
-        print("usage: python -m mirage [--purge-prompts]", file=sys.stderr)
+        print(
+            "usage: python -m mirage [--purge-prompts | shell --session ID | listen-shell]",
+            file=sys.stderr,
+        )
         return 2
     engine = build_app(config)
     print(f"mirage listening on http://{config.host}:{config.port}", flush=True)
@@ -52,3 +70,12 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         engine.ledger.close()
     return 0
+
+
+def _flag(args: list[str], name: str) -> str:
+    if name not in args:
+        return ""
+    index = args.index(name)
+    if index + 1 >= len(args):
+        return ""
+    return args[index + 1]

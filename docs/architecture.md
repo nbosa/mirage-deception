@@ -1,7 +1,7 @@
 # Architecture
 
 ```
-HTTP front door
+HTTP front door and fake shell
     -> session and canary notice
     -> HTTP cache in the ledger (hit: return the stored response)
     -> inference routes, or
@@ -16,9 +16,9 @@ The ledger is the source of truth. Telemetry is a log of what happened. If they 
 
 ## Front doors
 
-`httpfront.py` is a stdlib server bound to loopback. It never reads a requested path from disk.
+`httpfront.py` is the HTTP server. `shell.py` is the fake shell: `cat` and `ls -l` read the same ledger rows. `shellfront.py` is the stdin REPL and the loopback line listener. Neither reads the host filesystem.
 
-`sshfront.py` is a `Protocol` for a future SSH front door. Cowrie is not imported and not vendored. See [front-doors.md](front-doors.md).
+`sshfront.py` exposes `LedgerShell`, which runs one command through that shell. It does not listen. Cowrie is not imported. See [front-doors.md](front-doors.md).
 
 ## Intent Inferrer
 

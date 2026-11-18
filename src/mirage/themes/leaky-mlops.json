@@ -3,6 +3,16 @@
   "id": "leaky-mlops",
   "name": "Leaky MLOps gateway",
   "summary": "An internal inference gateway that also serves a forgotten dotenv, a model admin route, and a database dump.",
+  "narrative": "A startup that stood up an internal LLM gateway in a hurry.",
+  "hosts": ["gateway", "jupyter", "postgres-feature-store"],
+  "persona": {"naming": "snake_case", "company": "fictional-co", "locale": "th/en", "user": "mlops"},
+  "reward": {
+    "cred_access": 0.7,
+    "pii_access": 0.7,
+    "rce": 0.3,
+    "model_access": 0.7,
+    "lateral_move": 0.4
+  },
   "p_success_default": 0.7,
   "goals": {
     "chain.env": 0.7,
@@ -32,6 +42,16 @@
       "id": "mlops-eval-judge",
       "owned_by": "mlops-internal",
       "ollama_name": "mlops-eval-judge:latest"
+    },
+    {
+      "id": "internal-sec-ft-v3",
+      "owned_by": "mlops-internal",
+      "ollama_name": "internal-sec-ft:latest"
+    },
+    {
+      "id": "prod-support-70b",
+      "owned_by": "mlops-internal",
+      "ollama_name": "prod-support:latest"
     }
   ],
   "chain": [

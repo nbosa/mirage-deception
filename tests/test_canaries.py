@@ -43,9 +43,11 @@ def test_phones_cards_emails_and_tokens_are_synthetic():
         assert person.card_pan.startswith(TEST_BIN)
         assert len(person.card_pan) == 16
         assert luhn_ok(person.card_pan)
-        assert person.email.endswith("@canary.invalid")
+        assert person.email.endswith(".canary.invalid")
+        assert "@mail-" in person.email
         assert person.token.startswith("mr-rec-")
         assert person.token.lower() in person.email
+        assert person.order_id.startswith("order-")
 
 
 def test_identities_are_a_pure_function_of_the_seed():

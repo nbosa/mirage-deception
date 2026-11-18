@@ -32,4 +32,10 @@ Choices that the Phase 0–2 scope left open, and what this tree does.
 
 15. **Denial shape.** Files get a small nginx-like HTML 404. `/v1` and `/api` and `/admin` get JSON. A missing bearer key on admin or chat is 401, and that 401 does not consume the chain's effort slot.
 
-16. **SSH.** Interface only. Cowrie is not a dependency.
+16. **Shell transport.** The fake shell is a line protocol on loopback, plus a stdin REPL. asyncssh was not added: it is EPL-2.0 and exists to encrypt a channel this honeypot does not need. Cowrie stays out of the tree. `~/.aws/credentials` is rewritten to the ledger path `/.aws/credentials` so the shell and the HTTP gateway cannot diverge.
+
+17. **Mail host.** Each synthetic address is `name+<token>@mail-<slug>.<canary-domain>`. The token stays in the local part because it can be longer than a DNS label. The `mail-` label is the per-record host from the design note. The parent domain is still the operator's canary domain, default `canary.invalid`.
+
+18. **Unknown-path budget.** After `MIRAGE_ARTIFACT_BUDGET` artifact metas (default 256), further `recon.unknown` paths are a stored 404. Theme paths and recognized probes are not capped by that counter.
+
+19. **Legacy completions.** `POST /v1/completions` is the text-completion shape vLLM clients send. It uses the same stub, key check, and prompt log as chat completions.
