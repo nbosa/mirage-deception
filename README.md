@@ -191,6 +191,34 @@ PYTHONPATH=src python3 -m mirage shell --session lab
 # hostname
 ```
 
+## Attacker recording
+
+This is the self-play attacker on a live loopback gateway and line shell. The asciicast is [docs/selfplay.cast](docs/selfplay.cast) (asciicast v2). A player embed does not render on the repository page, so the GIF below is rendered from that same cast.
+
+![Self-play attacker on the leaky MLOps gateway](docs/selfplay.gif)
+
+1. Lands on the gateway. `/health` answers as mlops-gateway.
+2. Reads `/.env` and takes the minted lure key.
+3. Enters the fake shell on the same session.
+4. `ip a` shows the gateway on the simulated lab subnet.
+5. `nmap` answers from the topology. No packet is sent.
+6. Finds the minted jump credential.
+7. First hop. SSH is a ledger context switch.
+8. Finds the GPU credential on the jump host.
+9. Second hop, onto gpu-train-01.
+10. Finds the model-registry credential on the GPU node.
+11. Third hop, onto mlflow.
+12. Same session, now on mlflow.
+13. Finds canary records in the user export.
+14. Hits the canary: the same email is sent back to chat.
+
+Re-record both files from the live servers. Timing is fixed, so a second run matches byte for byte. Pillow is used only to draw the GIF.
+
+```bash
+pip install pillow
+PYTHONPATH=src python3 scripts/record_cast.py
+```
+
 ## Configuration
 
 | Variable | Default | Role |
@@ -237,6 +265,7 @@ PYTHONPATH=src python3 -m mirage shell --session lab
 - `src/mirage/network.py` — simulated lab topology, discovery, and hops
 - `src/mirage/shellfront.py` — stdin shell and the loopback line listener
 - `src/mirage/selfplay.py` — the benign localhost client
+- `scripts/record_cast.py` — records `docs/selfplay.cast` and renders `docs/selfplay.gif`
 - `docs/` — threat model, rules, schemas, decisions
 
 ## Tests
