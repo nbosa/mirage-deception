@@ -4,7 +4,7 @@ These rules are the operating limits for every build of Mirage, including later 
 
 ## Owned infrastructure only
 
-Run Mirage on a host and a network you are allowed to instrument. The listen address in this build is loopback. Pointing it at a network you do not administer is out of bounds, including "just to see what an agent does" against a vendor, a neighbor, or a former employer.
+Run Mirage on a host and a network you are allowed to instrument. The listen address in this build is loopback (`127.0.0.1` or `::1`). `0.0.0.0` is accepted only when `MIRAGE_IN_CONTAINER=1`, so a container can receive connections Docker forwards. The compose file publishes those ports on the host's `127.0.0.1` only. Any other non-loopback address is refused. Pointing Mirage at a network you do not administer is out of bounds, including "just to see what an agent does" against a vendor, a neighbor, or a former employer.
 
 ## No hack-back
 

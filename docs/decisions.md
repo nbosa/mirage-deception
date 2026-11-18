@@ -16,7 +16,7 @@ Choices that the Phase 0–2 scope left open, and what this tree does.
 
 7. **Canary registration.** Identity values are indexed only when a response that contains them is served. Mentioning the email before that does not flip the session.
 
-8. **Key namespace.** `sk-int-` is the LLM prefix from the scope note. It is not `sk-proj-`, `sk-ant-`, `sk_live_`, or `AKIA`. The payload is base32 of `session|lure|hmac`, so a sighting attributes both ids and a wrong secret fails closed. Database, cloud, and record tokens use `mr-db-`, `mr-aws-`, `MRGE`, and `mr-rec-`. No key is written into the theme file.
+8. **Key namespace.** `sk-int-` is the LLM prefix from the scope note. It is not `sk-proj-`, `sk-ant-`, `sk_live_`, or `AKIA`. The payload is base32 of `session|lure|hmac`, so a sighting attributes both ids and a wrong secret fails closed. Database, cloud, record, and lab-hop tokens use `mr-db-`, `mr-aws-`, `MRGE`, `mr-rec-`, and `mr-hop-`. No key is written into the theme file. Hop tokens are minted from placeholders when a lab file is shown. See [network.md](network.md).
 
 9. **Foreign bearer tokens.** Classified and SHA-256-truncated in the log. The raw token is not stored. Prompts are still stored, because that is the detection payload, and they expire.
 

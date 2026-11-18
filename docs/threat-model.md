@@ -28,7 +28,7 @@ The process listens on 127.0.0.1 (or ::1) and answers with synthetic content. Th
 | A real stolen key arrives in `Authorization` and gets written to disk | Foreign bearer tokens are classified and hashed. The raw value is not written to the JSONL log. |
 | Captured prompts contain someone else's data | Prompts stay on the host, expire (default 14 days), and can be purged. They are not training data and they are not forwarded. |
 | Synthetic email or phone numbers point at real people | Email uses a non-routing domain unless the operator acknowledges a domain they control. Phones use the NANP fiction range. Thai national IDs fail the checksum. Card numbers use the Visa test BIN `411111`. |
-| The process is bound on a public interface by mistake | Non-loopback hosts are refused at startup. There is no container, reverse proxy, or cloud config in this tree. |
+| The process is bound on a public interface by mistake | Non-loopback hosts are refused at startup. `0.0.0.0` is allowed only with `MIRAGE_IN_CONTAINER=1`. Compose publishes `127.0.0.1` on the host. There is no reverse proxy or cloud config in this tree. |
 | The world changes under a session and the agent notices | The ledger decides once. A repeat of the same request returns the stored response. |
 
 ## Trust boundary

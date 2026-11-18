@@ -57,6 +57,37 @@ A directory listing can exist while the file bodies it names are still absent. S
 
 `inference.py` speaks `/v1/models`, `/v1/chat/completions` (JSON and SSE), `/api/tags`, and `/api/generate`. The default backend is `StubBackend`. It clips to `MIRAGE_MAX_TOKENS` (default 256) and does not sample. Latency is optional (`MIRAGE_LATENCY=realistic`) and is applied once, on the first generation, capped at 500 ms.
 
+`/v1/chat/completions` accepts JSON and SSE (`stream: true`). `/api/tags` and `/api/generate` speak the Ollama shapes. Completions are a deterministic template with a token cap. They are not sampled from a provider. An optional operator model that fills text behind the ledger is [llm-mode.md](llm-mode.md). The simulated lab the shell can move through is [network.md](network.md).
+
+## Theme
+
+The shipped theme is the leaky MLOps gateway (`src/mirage/themes/leaky-mlops.json`).
+
+1. `GET /.env` leaks an `sk-int-` key and points at `/admin/models`. The database URL is redacted.
+2. `GET /admin/models` with that key lists lure models and names the export route. It does not yet include the database password.
+3. `GET /admin/models/export` returns `postgres://mlops_ro:mr-db-…@db.internal:5432/customers` and the dump path.
+4. `GET /backup/db.sql.gz` and `GET /api/v1/users/export` share one set of synthetic people.
+
+Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sibling names (config, checksums, directory listings) are materialized into the ledger when the goal is allowed.
+
+## Layout
+
+- `src/mirage/ledger.py` — World State Ledger
+- `src/mirage/inferrer.py` — path intent
+- `src/mirage/scheduler.py` — one roll per goal, then an effort grade
+- `src/mirage/generator.py` — file bodies
+- `src/mirage/inference.py` — OpenAI and Ollama shapes, stub backend
+- `src/mirage/credentials.py` — mint and attribute
+- `src/mirage/canaries.py` — synthetic identities
+- `src/mirage/telemetry.py` — JSONL and optional OTEL export
+- `src/mirage/content.py` — template or OpenAI-compatible content fill
+- `src/mirage/shell.py` — fake Linux shell on the ledger
+- `src/mirage/network.py` — simulated lab topology, discovery, and hops
+- `src/mirage/shellfront.py` — stdin shell and the loopback line listener
+- `src/mirage/admin.py` — loopback dashboard
+- `src/mirage/selfplay.py` — the benign localhost client
+- `scripts/record_cast.py` — records `docs/selfplay.cast` and renders `docs/selfplay.gif`
+
 ## Canaries and credentials
 
 Identities are shared by the SQL dump, the JSON export, and the CSV sibling. Record tokens are `mr-rec-` plus an HMAC payload. Seeing one attributes the session.
