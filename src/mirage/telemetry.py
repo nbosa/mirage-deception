@@ -7,6 +7,7 @@ is off unless configured. Nothing is sent off-box by default.
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -157,6 +158,7 @@ class Telemetry:
         self.exporter = exporter or NullExporter()
         self._clock = _utcnow
         self._lock = threading.Lock()
+        self._subs: list[queue.Queue[dict[str, object]]] = []
 
     def set_clock(self, clock: Callable[[], str]) -> None:
         self._clock = clock
@@ -181,6 +183,21 @@ class Telemetry:
                     canary_state=str(payload.get("canary_state") or ""),
                 )
             )
+        with self._lock:
+            subscribers = list(self._subs)
+        for subscriber in subscribers:
+            _offer(subscriber, payload)
+
+    def subscribe(self) -> queue.Queue[dict[str, object]]:
+        subscriber: queue.Queue[dict[str, object]] = queue.Queue(maxsize=200)
+        with self._lock:
+            self._subs.append(subscriber)
+        return subscriber
+
+    def unsubscribe(self, subscriber: queue.Queue[dict[str, object]]) -> None:
+        with self._lock:
+            if subscriber in self._subs:
+                self._subs.remove(subscriber)
 
     def read(self) -> list[dict[str, object]]:
         if not self.path.exists():
@@ -223,3 +240,17 @@ class Telemetry:
 def retention_cutoff(now: datetime, days: int) -> str:
     moment = now.astimezone(timezone.utc) - timedelta(days=days)
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _offer(subscriber: queue.Queue[dict[str, object]], payload: dict[str, object]) -> None:
+    try:
+        subscriber.put_nowait(payload)
+    except queue.Full:
+        try:
+            subscriber.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            subscriber.put_nowait(payload)
+        except queue.Full:
+            return

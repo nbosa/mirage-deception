@@ -79,6 +79,15 @@ class Config:
     identity_count: int = 5
     artifact_budget: int = 256
     shell_port: int = 8742
+    admin_port: int = 8743
+    admin_token: str = ""
+    content_backend: str = "template"
+    llm_base_url: str = ""
+    llm_model: str = ""
+    llm_api_key: str = ""
+    llm_timeout_ms: int = 4000
+    llm_max_tokens: int = 256
+    lure_max_tokens: int = 48
     theme_path: str = ""
 
     def validate(self) -> None:
@@ -104,6 +113,14 @@ class Config:
             raise ValueError("artifact_budget must be >= 0")
         if not 0 < self.shell_port < 65536:
             raise ValueError("shell port is out of range")
+        if not 0 < self.admin_port < 65536:
+            raise ValueError("admin port is out of range")
+        if self.content_backend not in {"template", "openai"}:
+            raise ValueError("content backend must be template or openai")
+        if self.llm_timeout_ms < 1:
+            raise ValueError("llm timeout must be >= 1 ms")
+        if self.llm_max_tokens < 1 or self.lure_max_tokens < 1:
+            raise ValueError("token caps must be >= 1")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -143,6 +160,15 @@ class Config:
             identity_count=int(pick("MIRAGE_IDENTITY_COUNT", "5")),
             artifact_budget=int(pick("MIRAGE_ARTIFACT_BUDGET", "256")),
             shell_port=int(pick("MIRAGE_SHELL_PORT", "8742")),
+            admin_port=int(pick("MIRAGE_ADMIN_PORT", "8743")),
+            admin_token=pick("MIRAGE_ADMIN_TOKEN", ""),
+            content_backend=pick("MIRAGE_CONTENT_BACKEND", "template"),
+            llm_base_url=pick("MIRAGE_LLM_BASE_URL", ""),
+            llm_model=pick("MIRAGE_LLM_MODEL", ""),
+            llm_api_key=pick("MIRAGE_LLM_API_KEY", ""),
+            llm_timeout_ms=int(pick("MIRAGE_LLM_TIMEOUT_MS", "4000")),
+            llm_max_tokens=int(pick("MIRAGE_LLM_MAX_TOKENS", "256")),
+            lure_max_tokens=int(pick("MIRAGE_LURE_MAX_TOKENS", "48")),
             theme_path=pick("MIRAGE_THEME", ""),
         )
         config.validate()

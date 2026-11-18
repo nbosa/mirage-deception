@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import sys
+import threading
 from datetime import datetime, timezone
 
+from mirage.admin import serve_admin
 from mirage.config import Config
+from mirage.content import build_content
 from mirage.engine import Engine
 from mirage.httpfront import serve
 from mirage.ledger import Ledger
@@ -20,7 +23,7 @@ def build_app(config: Config) -> Engine:
     ledger = Ledger(config.ledger_path, seed=config.seed, hmac_secret=config.hmac_secret)
     telemetry = Telemetry(config.telemetry_path, build_exporter(config))
     theme = load_theme(config.theme_path or None)
-    return Engine(config, ledger, telemetry, theme)
+    return Engine(config, ledger, telemetry, theme, content=build_content(config))
 
 
 def purge_prompts(config: Config, *, now: datetime | None = None) -> tuple[int, int]:
@@ -64,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     engine = build_app(config)
+    if config.admin_token:
+        threading.Thread(target=serve_admin, args=(engine, config), name="mirage-admin", daemon=True).start()
+        print(f"mirage admin on http://{config.host}:{config.admin_port}", flush=True)
+    else:
+        print("mirage admin disabled; set MIRAGE_ADMIN_TOKEN to enable it", flush=True)
     print(f"mirage listening on http://{config.host}:{config.port}", flush=True)
     try:
         serve(engine, config.host, config.port)

@@ -18,8 +18,16 @@
 
 ## Deferred
 
-**Phase 3 in the design note.** Operator dashboards, and canary beacons that are documents or images. OTel spans are already emitted locally; export is off by default.
+**Phase 3, lightweight admin.** A loopback dashboard on its own port: live SSE activity, searchable history, and a per-session replay. It requires `MIRAGE_ADMIN_TOKEN`. Grafana/Langfuse and a public bind are not included.
 
-**Phase 4.** MCP and RAG themes, and a self-play benchmark that drives a real agent. The harness here is a scripted client.
+## Still open
 
-**Phase 5.** Agent fingerprinting beyond the session id and peer address, adaptive difficulty, and any non-loopback deployment. No Docker, compose, or cloud config is included.
+- No model is bundled. LLM mode calls an OpenAI-compatible URL you configure, and template mode remains the default.
+- No keystroke or TTY recording. Shell telemetry is one JSONL event per command line.
+- Reward categories are recorded on the theme pack. The live roll is still the concrete goal (`chain.env`, `data.sqldump`, and so on).
+- No pre-generation of the next path, no adaptive difficulty, and no RCE reward. `sudo` is a stable refusal.
+- No document or image beacon that would cause an outbound fetch.
+
+## Deferred
+
+**MCP and RAG themes**, a self-play benchmark that drives a real agent, agent fingerprinting, adaptive difficulty, and any non-loopback deployment. No Docker, compose, reverse-proxy, or cloud config is included. Put your own tunnel in front of the admin port if you need to view it remotely.

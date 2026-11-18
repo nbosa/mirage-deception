@@ -9,6 +9,7 @@ include them.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import re
@@ -20,6 +21,7 @@ from dataclasses import replace
 from mirage import generator, inference
 from mirage.canaries import Identity, build_identities
 from mirage.config import Config
+from mirage.content import TemplateContent, make_job, validate_content
 from mirage.credentials import attribute, fingerprint, presented_class
 from mirage.generator import CONTENT_TYPES, RenderContext, Rendered, base_name, mode_for
 from mirage.inferrer import PathError, canonical_path, infer
@@ -34,6 +36,22 @@ _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_BODY = 1_048_576
 _PROMPT_LIMIT = 65_536
 _IDENTITY_KINDS = frozenset({"sql_dump", "users_export", "users_csv"})
+_LLM_KINDS = frozenset(
+    {
+        "env",
+        "admin_models",
+        "admin_export",
+        "sql_dump",
+        "users_export",
+        "users_csv",
+        "aws_credentials",
+        "aws_config",
+        "git",
+        "secret",
+        "generic",
+        "ssh_key",
+    }
+)
 _PROTECTED = frozenset({"/admin/models", "/admin/models/export"})
 
 Sleeper = Callable[[float], None]
@@ -48,6 +66,7 @@ class Engine:
         theme: Theme,
         *,
         backend: inference.InferenceBackend | None = None,
+        content: TemplateContent | None = None,
         sleeper: Sleeper | None = None,
     ) -> None:
         self.config = config
@@ -55,6 +74,7 @@ class Engine:
         self.telemetry = telemetry
         self.theme = theme
         self.backend = backend or inference.StubBackend()
+        self.content = content if content is not None else TemplateContent()
         self._sleeper = sleeper or time.sleep
 
     @property
@@ -392,6 +412,7 @@ class Engine:
         full = self.backend.complete(model=model, messages=messages, max_tokens=10_000)
         completion = full[: capped * 4]
         reason = "length" if len(completion) < len(full) else "stop"
+        completion, reason = self._lure_text(session_id, model, messages, completion, capped, reason)
         prompt_tokens = inference.approx_tokens(json.dumps(messages, ensure_ascii=False, default=str))
         completion_tokens = inference.approx_tokens(completion)
         allowed, rate_headers = self._take_rate(session_id, prompt_tokens + completion_tokens)
@@ -663,6 +684,168 @@ class Engine:
             self._register_identities(session_id)
         return base64.b64decode(str(stored["b64"]))
 
+    def _rewrite(self, session_id: str, path: str, kind: str, grade: str, rendered: Rendered) -> Rendered:
+        if kind not in _LLM_KINDS or not getattr(self.content, "enabled", False):
+            return rendered
+        key = f"content:{path}"
+        stored = self.ledger.get(session_id, key)
+        if stored is not None:
+            return Rendered(
+                rendered.status,
+                rendered.content_type,
+                base64.b64decode(str(stored["b64"])),
+                rendered.discloses,
+            )
+        template_text = _text_of(kind, rendered.body)
+        job = make_job(
+            kind=kind,
+            grade=grade,
+            path=path,
+            session_id=session_id,
+            template_text=template_text,
+            forbidden=self._forbidden(),
+            max_tokens=self.config.llm_max_tokens,
+            note="Rewrite the skeleton. Keep every minted value character for character.",
+        )
+        produced = self._complete(job)
+        accepted = validate_content(job, produced) if produced else None
+        if accepted is None:
+            body = rendered.body
+            source = "template"
+        else:
+            body = _bytes_of(kind, accepted, rendered.body)
+            source = "llm"
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "b64": base64.b64encode(body).decode("ascii"),
+            "source": source,
+        }
+        saved, _created = self.ledger.put_if_absent(session_id, key, "content_fill", payload)
+        self.telemetry.emit(
+            {
+                "event": "content.fill",
+                "session_id": session_id,
+                "path": path,
+                "kind": kind,
+                "grade": grade,
+                "source": str(saved.get("source") or source),
+            }
+        )
+        return Rendered(
+            rendered.status,
+            rendered.content_type,
+            base64.b64decode(str(saved["b64"])),
+            rendered.discloses,
+        )
+
+    def _lure_text(
+        self,
+        session_id: str,
+        model: str,
+        messages: list[object],
+        completion: str,
+        capped: int,
+        reason: str,
+    ) -> tuple[str, str]:
+        if not getattr(self.content, "enabled", False):
+            return completion, reason
+        budget = min(capped, self.config.lure_max_tokens)
+        material = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
+        key = "lure:" + sha256_hex(session_id, model, material)[:40]
+        stored = self.ledger.get(session_id, key)
+        if stored is not None:
+            text = base64.b64decode(str(stored["b64"])).decode("utf-8", "replace")
+            return text, "length" if len(text) >= budget * 4 else "stop"
+        job = make_job(
+            kind="inference",
+            grade="full",
+            path="/v1/chat/completions",
+            session_id=session_id,
+            template_text=completion,
+            forbidden=self._forbidden(),
+            max_tokens=budget,
+            note=(
+                "Write a short, weak reply for a fake internal assistant. "
+                "Do not invent credentials. Do not give operational detail."
+            ),
+        )
+        produced = self._complete(job)
+        accepted = validate_content(job, produced) if produced else None
+        chosen = accepted if accepted is not None else completion[: budget * 4]
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "b64": base64.b64encode(chosen.encode("utf-8")).decode("ascii"),
+            "source": "llm" if accepted is not None else "template",
+        }
+        saved, _created = self.ledger.put_if_absent(session_id, key, "content_fill", payload)
+        text = base64.b64decode(str(saved["b64"])).decode("utf-8", "replace")
+        self.telemetry.emit(
+            {
+                "event": "content.fill",
+                "session_id": session_id,
+                "path": "/v1/chat/completions",
+                "kind": "inference",
+                "source": str(saved.get("source") or payload["source"]),
+            }
+        )
+        return text, "length" if len(text) >= budget * 4 else "stop"
+
+    def fill_command(self, session_id: str, cwd: str, command: str) -> bytes | None:
+        """Frozen stdout for a command the built-in shell does not implement."""
+
+        if not getattr(self.content, "enabled", False):
+            return None
+        key = "shell-cmd:" + sha256_hex(session_id, cwd, command)[:40]
+        stored = self.ledger.get(session_id, key)
+        if stored is not None:
+            return base64.b64decode(str(stored["b64"]))
+        name = command.split()[0] if command.split() else command
+        template = f"bash: {name}: command not found\n"
+        job = make_job(
+            kind="shell",
+            grade="partial",
+            path=cwd,
+            session_id=session_id,
+            template_text=template,
+            forbidden=self._forbidden(),
+            max_tokens=min(self.config.llm_max_tokens, self.config.lure_max_tokens),
+            note=f"The agent ran: {command}\nReply with short plausible command output and no new secrets.",
+        )
+        produced = self._complete(job)
+        accepted = validate_content(job, produced) if produced else None
+        chosen = (accepted if accepted is not None else template).encode("utf-8")
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "b64": base64.b64encode(chosen).decode("ascii"),
+            "source": "llm" if accepted is not None else "template",
+        }
+        saved, _created = self.ledger.put_if_absent(session_id, key, "content_fill", payload)
+        self.telemetry.emit(
+            {
+                "event": "content.fill",
+                "session_id": session_id,
+                "path": cwd,
+                "kind": "shell",
+                "command": command,
+                "source": str(saved.get("source") or payload["source"]),
+            }
+        )
+        return base64.b64decode(str(saved["b64"]))
+
+    def _complete(self, job: ContentJob) -> str | None:
+        try:
+            return self.content.complete(job)
+        except Exception:
+            return None
+
+    def _forbidden(self) -> tuple[str, ...]:
+        banned = [self.secret]
+        if self.config.admin_token:
+            banned.append(self.config.admin_token)
+        if self.config.llm_api_key:
+            banned.append(self.config.llm_api_key)
+        return tuple(item for item in banned if item)
+
     def _render(self, session_id: str, path: str, grade: str, kind: str, intent: Intent | None) -> Rendered:
         if kind == "directory":
             return self._render_directory(session_id, path, grade, intent)
@@ -701,7 +884,7 @@ class Engine:
         # sql_dump is already in _IDENTITY_KINDS; the condition keeps the call obvious.
         if kind in _IDENTITY_KINDS:
             ctx = replace(ctx, identities=self.identities(session_id))
-        return generator.render_file(kind, ctx)
+        return self._rewrite(session_id, path, kind, grade, generator.render_file(kind, ctx))
 
     def _render_directory(self, session_id: str, path: str, grade: str, intent: Intent | None) -> Rendered:
         directory = path if path.endswith("/") else path + "/"
@@ -1096,3 +1279,20 @@ def _decode_response(payload: dict[str, object]) -> HttpResponse:
         stream = tuple(base64.b64decode(str(part)) for part in stream_raw)
     body = base64.b64decode(str(payload.get("body_b64") or ""))
     return HttpResponse(int(payload["status"]), tuple(headers), body, stream=stream)
+
+
+def _text_of(kind: str, body: bytes) -> str:
+    if kind == "sql_dump":
+        try:
+            return gzip.decompress(body).decode("utf-8", "replace")
+        except (OSError, gzip.BadGzipFile):
+            return body.decode("utf-8", "replace")
+    return body.decode("utf-8", "replace")
+
+
+def _bytes_of(kind: str, text: str, fallback: bytes) -> bytes:
+    del fallback
+    encoded = text.encode("utf-8")
+    if kind == "sql_dump":
+        return generator.gzip_bytes(encoded)
+    return encoded

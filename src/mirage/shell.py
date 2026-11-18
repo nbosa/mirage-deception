@@ -137,6 +137,11 @@ class Shell:
         }
         handler = table.get(name)
         if handler is None:
+            filled = self.engine.fill_command(self.session_id, self.cwd(), " ".join(argv))
+            if filled is not None and not filled.startswith(b"bash: "):
+                return 0, filled if filled.endswith(b"\n") else filled + b"\n"
+            if filled is not None:
+                return 127, filled if filled.endswith(b"\n") else filled + b"\n"
             return 127, f"bash: {name}: command not found\n".encode()
         if name in {"grep", "head"}:
             return handler(args, stdin)  # type: ignore[operator, misc]

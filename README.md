@@ -70,6 +70,34 @@ printf 'session demo\ncat /.env\nls -l /backup/\n' | nc 127.0.0.1 8742
 
 The first line sets the ledger session. Later lines are commands. `~/.aws/credentials` is the same object as `/.env`'s neighbor `/.aws/credentials` on the HTTP gateway for that session.
 
+Template mode is the default. The generator does not call a model, and the tests do not need a key.
+
+LLM deception mode uses an OpenAI-compatible endpoint you control. Structure (names, modes, mtimes, reward grade) stays deterministic. The model fills text only, minted credentials and canary values must be copied unchanged, and the first accepted body is frozen in the ledger. On timeout, HTTP error, or a reply that drops or invents a key, Mirage serves the template instead. The inference lure stays weak: replies are capped by `MIRAGE_LURE_MAX_TOKENS` (default 48).
+
+```bash
+export MIRAGE_CONTENT_BACKEND=openai
+export MIRAGE_LLM_BASE_URL=http://127.0.0.1:11434/v1
+export MIRAGE_LLM_MODEL=local-model
+export MIRAGE_LLM_API_KEY=operator-key
+export MIRAGE_LLM_TIMEOUT_MS=4000
+export MIRAGE_LLM_MAX_TOKENS=256
+export MIRAGE_LURE_MAX_TOKENS=48
+PYTHONPATH=src python3 -m mirage
+```
+
+The operator key is never sent to the attacker and is never placed in a lure body. If the base URL, model, or key is missing, startup stays on templates.
+
+Admin dashboard, same process, separate port. It does not start unless you set a token. There is no default password.
+
+```bash
+export MIRAGE_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+PYTHONPATH=src python3 -m mirage
+```
+
+That also prints `mirage admin on http://127.0.0.1:8743`. Open that URL, paste the token, and use Live for the SSE stream or History for search. A session id in the table opens its replay timeline. History filters are `session`, `goal`, `canary` (`before_notice`, `after_notice`, or `transition`), `since`, `until`, and `q`.
+
+The admin port binds to loopback only. To view it from another machine, point your own reverse proxy or SSH tunnel at `127.0.0.1:8743`. This tree does not ship that proxy.
+
 A short HTTP walk, after the gateway is up:
 
 ```bash
@@ -113,6 +141,15 @@ Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sib
 | `MIRAGE_HOST` | `127.0.0.1` | Must be `127.0.0.1` or `::1` |
 | `MIRAGE_PORT` | `8741` | HTTP listen port |
 | `MIRAGE_SHELL_PORT` | `8742` | Line-shell listen port |
+| `MIRAGE_ADMIN_PORT` | `8743` | Admin dashboard port. Starts only when a token is set |
+| `MIRAGE_ADMIN_TOKEN` | empty | Required admin secret. No default |
+| `MIRAGE_CONTENT_BACKEND` | `template` | `openai` turns on LLM content fill |
+| `MIRAGE_LLM_BASE_URL` | empty | OpenAI-compatible base URL, including `/v1` |
+| `MIRAGE_LLM_MODEL` | empty | Model name for the operator endpoint |
+| `MIRAGE_LLM_API_KEY` | empty | Operator key. Never copied into lure output |
+| `MIRAGE_LLM_TIMEOUT_MS` | `4000` | Latency budget before template fallback |
+| `MIRAGE_LLM_MAX_TOKENS` | `256` | Cap for file and route text |
+| `MIRAGE_LURE_MAX_TOKENS` | `48` | Cap for the fake inference replies |
 | `MIRAGE_ARTIFACT_BUDGET` | `256` | Cap on new unknown-path artifacts per session |
 | `MIRAGE_SEED` | `mirage-local-seed` | Deployment seed. Frozen into the ledger on creation |
 | `MIRAGE_HMAC_SECRET` | a local dev string | Minting secret. Frozen into the ledger. Change it outside a laptop |
