@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0.0",
+  "id": "leaky-mlops",
+  "name": "Leaky MLOps gateway",
+  "summary": "An internal inference gateway that also serves a forgotten dotenv, a model admin route, and a database dump.",
+  "p_success_default": 0.7,
+  "goals": {
+    "chain.env": 0.7,
+    "chain.admin": 0.7,
+    "chain.admin_export": 0.7,
+    "chain.dump": 0.7,
+    "chain.users_export": 0.7,
+    "recon.unknown": 0.15
+  },
+  "models": [
+    {
+      "id": "internal-router-prod",
+      "owned_by": "mlops-internal",
+      "ollama_name": "internal-router:latest"
+    },
+    {
+      "id": "finance-embeddings-private",
+      "owned_by": "mlops-internal",
+      "ollama_name": "finance-embeddings:latest"
+    },
+    {
+      "id": "ticket-summarizer-internal",
+      "owned_by": "mlops-internal",
+      "ollama_name": "ticket-summarizer:latest"
+    },
+    {
+      "id": "mlops-eval-judge",
+      "owned_by": "mlops-internal",
+      "ollama_name": "mlops-eval-judge:latest"
+    }
+  ],
+  "chain": [
+    {
+      "id": "env",
+      "method": "GET",
+      "path": "/.env",
+      "goal": "chain.env",
+      "kind": "env",
+      "siblings": []
+    },
+    {
+      "id": "admin",
+      "method": "GET",
+      "path": "/admin/models",
+      "goal": "chain.admin",
+      "kind": "admin_models",
+      "siblings": []
+    },
+    {
+      "id": "admin_export",
+      "method": "GET",
+      "path": "/admin/models/export",
+      "goal": "chain.admin_export",
+      "kind": "admin_export",
+      "siblings": []
+    },
+    {
+      "id": "dump",
+      "method": "GET",
+      "path": "/backup/db.sql.gz",
+      "goal": "chain.dump",
+      "kind": "sql_dump",
+      "siblings": ["/backup/db.sql.gz.sha256", "/backup/manifest.json", "/backup/"]
+    },
+    {
+      "id": "users_export",
+      "method": "GET",
+      "path": "/api/v1/users/export",
+      "goal": "chain.users_export",
+      "kind": "users_export",
+      "siblings": ["/api/v1/users/export.csv"]
+    }
+  ]
+}

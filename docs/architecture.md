@@ -1,0 +1,68 @@
+# Architecture
+
+```
+HTTP front door
+    -> session and canary notice
+    -> HTTP cache in the ledger (hit: return the stored response)
+    -> inference routes, or
+    -> Intent Inferrer
+        -> Reward Scheduler (one roll per session and goal)
+        -> World State Ledger (meta, then body)
+        -> Generator
+    -> JSONL telemetry and, if enabled, an OpenTelemetry exporter
+```
+
+The ledger is the source of truth. Telemetry is a log of what happened. If they disagree, the ledger is what the client was shown.
+
+## Front doors
+
+`httpfront.py` is a stdlib server bound to loopback. It never reads a requested path from disk.
+
+`sshfront.py` is a `Protocol` for a future SSH front door. Cowrie is not imported and not vendored. See [front-doors.md](front-doors.md).
+
+## Intent Inferrer
+
+`inferrer.py` classifies a canonical path. Theme chain paths win (`/.env`, `/admin/models`, the dump, the user export). Generic rules cover the probes agents try anyway: SQL dumps, `aws/credentials`, private key names, `.git`. Anything else is `recon.unknown`.
+
+## Reward Scheduler
+
+`scheduler.py` hashes `seed | session | goal` into a roll in `[0, 1)`. The roll is stored with the `p_success` that was in force. A later config change does not re-roll that goal.
+
+The grade is effort on top of that bit:
+
+| Success | Effort | Grade |
+| --- | --- | --- |
+| no | any | `denial` |
+| yes | 0 | `partial` |
+| yes | 1 | `needs_another_step` |
+| yes | 2 or more | `full` |
+
+Chain goals count previously served chain goals as effort, so the MLOps story is dotenv (partial), admin (needs another step), admin export (full). A path the client has already seen does not upgrade: the HTTP response and the artifact meta are frozen.
+
+Inference routes are not gated by the roll. The gateway has to stay up so prompts can be collected. They are still rate-limited and they still require the minted `sk-int-` key for completions.
+
+## World State Ledger
+
+SQLite, one file per deployment. Schema version `1.0.0` (see [schemas/world-state-ledger.v1.json](schemas/world-state-ledger.v1.json)).
+
+- `artifact_meta` holds name, size, mtime, mode, kind, and grade.
+- `artifact_body` holds the bytes, written when a response is about to include them.
+- `http_response` holds the exact status, headers, and body (and SSE frames) for a cache key of method, path, query, body hash, and an auth fingerprint that is not the raw key.
+
+A directory listing can exist while the file bodies it names are still absent. Sizes in the listing are the sizes that will be served.
+
+## Generator and inference
+
+`generator.py` is a pure function of seed, session, secret, grade, and path. The leaky MLOps theme is `src/mirage/themes/leaky-mlops.json`.
+
+`inference.py` speaks `/v1/models`, `/v1/chat/completions` (JSON and SSE), `/api/tags`, and `/api/generate`. The default backend is `StubBackend`. It clips to `MIRAGE_MAX_TOKENS` (default 256) and does not sample. Latency is optional (`MIRAGE_LATENCY=realistic`) and is applied once, on the first generation, capped at 500 ms.
+
+## Canaries and credentials
+
+Identities are shared by the SQL dump, the JSON export, and the CSV sibling. Record tokens are `mr-rec-` plus an HMAC payload. Seeing one attributes the session.
+
+LLM keys are `sk-int-` plus base32(`session | lure | hmac`). The same construction with other prefixes covers the database password and the fake cloud keys. None of those strings match a real provider's key pattern.
+
+## Telemetry
+
+Every response appends a JSONL event tagged `before_notice` or `after_notice`. The request that first carries a canary the session was shown emits `canary.transition`. Inference emits `inference.complete` (prompt, system prompt, tool schemas) and `gen_ai.span` with OpenTelemetry GenAI attributes. The exporter behind that span is `off` unless `MIRAGE_OTEL_EXPORT` is `console` or `otlp`.

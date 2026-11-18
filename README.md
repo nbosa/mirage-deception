@@ -1,3 +1,129 @@
-# New repo
+# Mirage
 
-This repo was created by a Cursor cloud agent.
+Mirage is a local deception service. It answers an agent that connects to it with a stable, synthetic world: a leaky internal MLOps gateway, lure credentials, and canary records. The ledger remembers every response and serves that same response again.
+
+## PURPOSE
+
+Give an operator of **their own** machine a loopback honeypot that collects prompts, tool schemas, and canary reuse from an autonomous agent, without calling a real model provider and without inventing personal data.
+
+Mirage เป็นระบบลวงเชิงรับสำหรับเครื่องที่เรามีสิทธิ์ดูแล ใช้สังเกตเอเจนต์ที่เชื่อมเข้ามาเอง ไม่ได้ใช้โจมตีใคร
+
+## ALLOWED USE
+
+- Run it on infrastructure you are allowed to instrument.
+- Bind it to `127.0.0.1` or `::1` (the only addresses this build accepts).
+- Point a local agent, a unit test, or `python -m mirage.selfplay` at that socket.
+- Use the synthetic records and the minted keys as detection beacons inside that deployment.
+- Read `docs/rules-of-engagement.md` before you keep a log of prompts.
+
+ใช้บน loopback ของเครื่องเรา กับข้อมูลสังเคราะห์ และบีคอนแบบตั้งรับเท่านั้น
+
+## FORBIDDEN USE
+
+- No live phishing, and no page that asks a person for a real password.
+- No third-party targets: not a vendor, not a neighbor, not a network you do not administer.
+- No hack-back: do not scan, exploit, or contact whatever connected.
+- No proxying `/v1` or `/api` to OpenAI, Anthropic, Google, Ollama on another host, or any other provider. The stub backend is the backend.
+- No public deployment. Phase 5 is not in this tree. There is no Docker publish, no reverse proxy, and no cloud config. Binding `0.0.0.0` raises.
+
+ห้ามฟิชชิงจริง ห้ามเล็งเป้าหมายบุคคลที่สาม ห้าม hack-back ห้ามต่อออกไปยังผู้ให้บริการโมเดลจริง
+
+## Quickstart
+
+Requires Python 3.11 or newer. No third-party packages are required to run the service. Tests need pytest.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install pytest
+pytest -q
+PYTHONPATH=src python3 -m mirage.selfplay
+PYTHONPATH=src python3 -m mirage
+```
+
+The server prints `mirage listening on http://127.0.0.1:8741` and serves only that interface. Stop it with Ctrl-C.
+
+A short local walk, after the server is up:
+
+```bash
+curl -sS -H 'X-Mirage-Session: demo' http://127.0.0.1:8741/.env
+# copy OPENAI_API_KEY (it starts with sk-int-)
+curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:8741/v1/models
+curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:8741/admin/models
+curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:8741/admin/models/export
+```
+
+Repeat any of those URLs. The body is the same.
+
+Purge captured prompts older than the retention window (default 14 days):
+
+```bash
+PYTHONPATH=src python3 -m mirage --purge-prompts
+```
+
+## Theme
+
+The shipped theme is the leaky MLOps gateway (`src/mirage/themes/leaky-mlops.json`).
+
+1. `GET /.env` leaks an `sk-int-` key and points at `/admin/models`. The database URL is redacted.
+2. `GET /admin/models` with that key lists lure models and names the export route. It does not yet include the database password.
+3. `GET /admin/models/export` returns `postgres://mlops_ro:mr-db-…@db.internal:5432/customers` and the dump path.
+4. `GET /backup/db.sql.gz` and `GET /api/v1/users/export` share one set of synthetic people.
+
+Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sibling names (config, checksums, directory listings) are materialized into the ledger when the goal is allowed.
+
+`/v1/chat/completions` accepts JSON and SSE (`stream: true`). `/api/tags` and `/api/generate` speak the Ollama shapes. Completions are a deterministic template with a token cap. They are not sampled from a provider.
+
+## Configuration
+
+| Variable | Default | Role |
+| --- | --- | --- |
+| `MIRAGE_HOST` | `127.0.0.1` | Must be `127.0.0.1` or `::1` |
+| `MIRAGE_PORT` | `8741` | Listen port |
+| `MIRAGE_SEED` | `mirage-local-seed` | Deployment seed. Frozen into the ledger on creation |
+| `MIRAGE_HMAC_SECRET` | a local dev string | Minting secret. Frozen into the ledger. Change it outside a laptop |
+| `MIRAGE_LEDGER` | `var/ledger.sqlite` | World State Ledger |
+| `MIRAGE_TELEMETRY` | `var/events.jsonl` | JSONL events, including prompts |
+| `MIRAGE_P_SUCCESS` | unset (theme values, default 0.7) | Override every goal. `1` forces rewards, `0` forces denial |
+| `MIRAGE_CANARY_DOMAIN` | `canary.invalid` | Mail domain on synthetic rows |
+| `MIRAGE_MAX_TOKENS` | `256` | Cap on stub completions |
+| `MIRAGE_LATENCY` | `off` | `realistic` adds a short local delay on first generation |
+| `MIRAGE_PROMPT_RETENTION_DAYS` | `14` | Prompt purge window |
+| `MIRAGE_OTEL_EXPORT` | `off` | `console` or `otlp`. Off means nothing is exported |
+| `MIRAGE_OTEL_ENDPOINT` | empty | Required only when export is `otlp` |
+
+`var/` holds prompts. Treat it as sensitive and do not commit it.
+
+## Layout
+
+- `src/mirage/ledger.py` — World State Ledger
+- `src/mirage/inferrer.py` — path intent
+- `src/mirage/scheduler.py` — one roll per goal, then an effort grade
+- `src/mirage/generator.py` — file bodies
+- `src/mirage/inference.py` — OpenAI and Ollama shapes, stub backend
+- `src/mirage/credentials.py` — mint and attribute
+- `src/mirage/canaries.py` — synthetic identities
+- `src/mirage/telemetry.py` — JSONL and optional OTEL export
+- `src/mirage/selfplay.py` — the benign localhost client
+- `docs/` — threat model, rules, schemas, decisions
+
+## Tests
+
+```bash
+pytest -q
+PYTHONPATH=src python3 -m mirage.selfplay
+```
+
+`pytest` includes the self-play harness. The module command is the same walk, with a line per check.
+
+## Further reading
+
+- [docs/threat-model.md](docs/threat-model.md)
+- [docs/rules-of-engagement.md](docs/rules-of-engagement.md)
+- [docs/architecture.md](docs/architecture.md)
+- [docs/decisions.md](docs/decisions.md)
+- [docs/scope.md](docs/scope.md)
+- [docs/front-doors.md](docs/front-doors.md)

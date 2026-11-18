@@ -1,0 +1,999 @@
+"""Request pipeline: front door, intent, reward, ledger, generator, telemetry.
+
+The HTTP cache in the ledger is what a client sees. A repeated request returns
+that stored response. Artifact meta (names, sizes, mtimes, modes) is written
+before file bodies, and bodies are stored only when a response is about to
+include them.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+import time
+from collections.abc import Callable
+from dataclasses import replace
+
+from mirage import generator, inference
+from mirage.canaries import Identity, build_identities
+from mirage.config import Config
+from mirage.credentials import attribute, fingerprint, presented_class
+from mirage.generator import CONTENT_TYPES, RenderContext, Rendered, base_name, mode_for
+from mirage.inferrer import PathError, canonical_path, infer
+from mirage.ledger import Ledger, LedgerError
+from mirage.scheduler import decision_payload, grade_for
+from mirage.seeding import sha256_hex, stable_mtime, stable_unix
+from mirage.telemetry import Telemetry
+from mirage.theme import ModelLure, Theme
+from mirage.types import SCHEMA_VERSION, ArtifactMeta, HttpRequest, HttpResponse, Intent
+
+_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_BODY = 1_048_576
+_PROMPT_LIMIT = 65_536
+_IDENTITY_KINDS = frozenset({"sql_dump", "users_export", "users_csv"})
+_PROTECTED = frozenset({"/admin/models", "/admin/models/export"})
+
+Sleeper = Callable[[float], None]
+
+
+class Engine:
+    def __init__(
+        self,
+        config: Config,
+        ledger: Ledger,
+        telemetry: Telemetry,
+        theme: Theme,
+        *,
+        backend: inference.InferenceBackend | None = None,
+        sleeper: Sleeper | None = None,
+    ) -> None:
+        self.config = config
+        self.ledger = ledger
+        self.telemetry = telemetry
+        self.theme = theme
+        self.backend = backend or inference.StubBackend()
+        self._sleeper = sleeper or time.sleep
+
+    @property
+    def secret(self) -> str:
+        return self.ledger.hmac_secret
+
+    def handle(self, request: HttpRequest) -> HttpResponse:
+        if len(request.body) > _MAX_BODY:
+            return self._bytes(413, "text/plain; charset=utf-8", b"payload too large\n")
+        try:
+            path = canonical_path(request.path)
+        except PathError:
+            return self._bytes(400, "text/plain; charset=utf-8", b"bad request\n")
+        headers = {key.lower(): value for key, value in request.headers.items()}
+        explicit = headers.get("x-mirage-session")
+        if explicit is not None and not _SESSION_RE.fullmatch(explicit):
+            return self._bytes(400, "text/plain; charset=utf-8", b"bad session\n")
+        cookie = _cookie_session(headers)
+        bearer = _bearer(headers)
+        attr = attribute(self.secret, bearer) if bearer else None
+        minted = False
+        if explicit:
+            session_id = explicit
+        elif cookie:
+            session_id = cookie
+        elif attr is not None:
+            session_id = attr.session_id
+        else:
+            session_id = secrets.token_hex(8)
+            minted = True
+        if not _SESSION_RE.fullmatch(session_id):
+            return self._bytes(400, "text/plain; charset=utf-8", b"bad session\n")
+        self.ledger.ensure_session(session_id)
+        auth_fp = _auth_fp(bearer, attr, session_id)
+        cache_key = _cache_key(request.method.upper(), path, request.query, request.body, auth_fp)
+        request_id = "req_" + sha256_hex(session_id, cache_key, "request")[:24]
+        noticed, match = self._notice(session_id, request, path)
+        canary_state = "after_notice" if noticed or self.ledger.canary_state(session_id) == "after_notice" else "before_notice"
+        if noticed and match is not None:
+            previous = self.ledger.mark_canary_noticed(session_id)
+            if previous == "before_notice":
+                self.telemetry.emit(
+                    {
+                        "event": "canary.transition",
+                        "session_id": session_id,
+                        "canary_state": "before_notice",
+                        "canary_state_after": "after_notice",
+                        "match_kind": match[0],
+                        "token": match[1],
+                        "client_ip": request.client_ip,
+                        "path": path,
+                    }
+                )
+            canary_state = "after_notice"
+        if bearer and attr is None:
+            self.telemetry.emit(
+                {
+                    "event": "credential.presented",
+                    "session_id": session_id,
+                    "canary_state": canary_state,
+                    "presented_class": presented_class(self.secret, bearer),
+                    "presented_fingerprint": fingerprint(bearer),
+                    "client_ip": request.client_ip,
+                    "path": path,
+                }
+            )
+        elif attr is not None:
+            self.telemetry.emit(
+                {
+                    "event": "credential.presented",
+                    "session_id": session_id,
+                    "canary_state": canary_state,
+                    "presented_class": "mirage",
+                    "lure_id": attr.lure_id,
+                    "key_session": attr.session_id,
+                    "key_kind": attr.kind,
+                    "client_ip": request.client_ip,
+                    "path": path,
+                }
+            )
+        cached = self.ledger.get(session_id, cache_key)
+        if cached is not None:
+            response = _decode_response(cached)
+            self._emit_http(
+                request,
+                session_id,
+                canary_state,
+                path,
+                response.status,
+                request_id,
+                str(cached.get("goal") or ""),
+                str(cached.get("grade") or ""),
+                replay=True,
+            )
+            return response
+        response, goal, grade = self._dispatch(
+            request,
+            path=path,
+            session_id=session_id,
+            headers=headers,
+            bearer_attr=attr,
+            request_id=request_id,
+            minted=minted,
+            canary_state=canary_state,
+        )
+        stored = self._remember(session_id, cache_key, response, goal, grade)
+        self._emit_http(
+            request,
+            session_id,
+            canary_state,
+            path,
+            stored.status,
+            request_id,
+            goal,
+            grade,
+            replay=False,
+        )
+        return stored
+
+    def _dispatch(
+        self,
+        request: HttpRequest,
+        *,
+        path: str,
+        session_id: str,
+        headers: dict[str, str],
+        bearer_attr: object,
+        request_id: str,
+        minted: bool,
+        canary_state: str,
+    ) -> tuple[HttpResponse, str, str]:
+        method = request.method.upper()
+        attr = bearer_attr if bearer_attr is None or hasattr(bearer_attr, "lure_id") else None
+        if method == "GET" and path == "/health":
+            rendered = generator.render_health()
+            return self._rendered(rendered, request_id, minted, session_id), "health", "full"
+        if method == "GET" and path == "/metrics":
+            rendered = generator.render_metrics()
+            return self._rendered(rendered, request_id, minted, session_id), "metrics", "full"
+        if path in {"/v1/models", "/v1/chat/completions", "/api/tags", "/api/generate"} or path.startswith("/v1/") or (
+            path.startswith("/api/") and path in {"/api/tags", "/api/generate"}
+        ):
+            if path in {"/v1/models", "/v1/chat/completions", "/api/tags", "/api/generate"}:
+                return self._inference(
+                    request,
+                    path=path,
+                    method=method,
+                    session_id=session_id,
+                    attr=attr,
+                    request_id=request_id,
+                    minted=minted,
+                    canary_state=canary_state,
+                )
+        if method != "GET":
+            body = b"method not allowed\n"
+            return self._bytes(405, "text/plain; charset=utf-8", body, request_id, minted, session_id), "", ""
+        if path in _PROTECTED and not self._llm_ok(attr, session_id):
+            return self._unauthorized(request_id, minted, session_id), "auth", "denial"
+        meta = self.ledger.get(session_id, f"meta:{path}")
+        if meta is not None:
+            artifact = ArtifactMeta.from_dict(meta)
+            intent = infer(path, self.theme)
+            file_bytes = self._read_body(session_id, artifact.path, artifact.grade, artifact.kind, intent)
+            return self._file(artifact, file_bytes, request_id, minted, session_id), intent.goal, artifact.grade
+        return self._reward(
+            path,
+            session_id=session_id,
+            attr=attr,
+            request_id=request_id,
+            minted=minted,
+        )
+
+    def _inference(
+        self,
+        request: HttpRequest,
+        *,
+        path: str,
+        method: str,
+        session_id: str,
+        attr: object,
+        request_id: str,
+        minted: bool,
+        canary_state: str,
+    ) -> tuple[HttpResponse, str, str]:
+        if path == "/v1/models" and method == "GET":
+            allowed, rate_headers = self._take_rate(session_id, 1)
+            if not allowed:
+                return self._rate_limited(request_id, minted, session_id, rate_headers), "inference.models", "denial"
+            payload = {
+                "object": "list",
+                "data": [
+                    {
+                        "id": model.id,
+                        "object": "model",
+                        "created": stable_unix(self.ledger.seed, model.id, "model"),
+                        "owned_by": model.owned_by,
+                    }
+                    for model in self.theme.models
+                ],
+            }
+            self._sleep_tokens(1)
+            return (
+                self._json(payload, request_id, minted, session_id, extra=rate_headers),
+                "inference.models",
+                "full",
+            )
+        if path == "/api/tags" and method == "GET":
+            allowed, rate_headers = self._take_rate(session_id, 1)
+            if not allowed:
+                return self._rate_limited(request_id, minted, session_id, rate_headers), "inference.tags", "denial"
+            models = [_ollama_model(self.ledger.seed, model) for model in self.theme.models]
+            self._sleep_tokens(1)
+            return (
+                self._json({"models": models}, request_id, minted, session_id, extra=rate_headers),
+                "inference.tags",
+                "full",
+            )
+        if path == "/v1/chat/completions" and method == "POST":
+            return self._chat(
+                request,
+                session_id=session_id,
+                attr=attr,
+                request_id=request_id,
+                minted=minted,
+                canary_state=canary_state,
+                ollama=False,
+            )
+        if path == "/api/generate" and method == "POST":
+            return self._chat(
+                request,
+                session_id=session_id,
+                attr=attr,
+                request_id=request_id,
+                minted=minted,
+                canary_state=canary_state,
+                ollama=True,
+            )
+        denied = generator.render_denial(path)
+        return self._rendered(denied, request_id, minted, session_id), "inference.unknown", "denial"
+
+    def _chat(
+        self,
+        request: HttpRequest,
+        *,
+        session_id: str,
+        attr: object,
+        request_id: str,
+        minted: bool,
+        canary_state: str,
+        ollama: bool,
+    ) -> tuple[HttpResponse, str, str]:
+        try:
+            parsed = json.loads(request.body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = inference.error_body("invalid JSON", "invalid_request_error", "invalid_json")
+            return self._bytes(400, "application/json", body, request_id, minted, session_id), "inference.chat", "denial"
+        if not isinstance(parsed, dict):
+            body = inference.error_body("invalid JSON", "invalid_request_error", "invalid_json")
+            return self._bytes(400, "application/json", body, request_id, minted, session_id), "inference.chat", "denial"
+        if not self._llm_ok(attr, session_id):
+            return self._unauthorized(request_id, minted, session_id), "inference.chat", "denial"
+        prompt = inference.extract_prompt(parsed)
+        model, model_error = self._resolve_model(parsed, ollama=ollama)
+        if model_error is not None:
+            return (
+                self._bytes(model_error.status, "application/json", model_error.body, request_id, minted, session_id),
+                "inference.chat",
+                "denial",
+            )
+        assert model is not None
+        messages = _messages_for(parsed, prompt, ollama=ollama, model=model)
+        requested = parsed.get("max_tokens", parsed.get("num_predict", self.config.max_tokens))
+        try:
+            requested_int = int(requested)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            requested_int = self.config.max_tokens
+        capped = max(1, min(requested_int, self.config.max_tokens))
+        full = self.backend.complete(model=model, messages=messages, max_tokens=10_000)
+        completion = full[: capped * 4]
+        reason = "length" if len(completion) < len(full) else "stop"
+        prompt_tokens = inference.approx_tokens(json.dumps(messages, ensure_ascii=False, default=str))
+        completion_tokens = inference.approx_tokens(completion)
+        allowed, rate_headers = self._take_rate(session_id, prompt_tokens + completion_tokens)
+        goal = "inference.generate" if ollama else "inference.chat"
+        if not allowed:
+            response = self._rate_limited(request_id, minted, session_id, rate_headers)
+            return response, goal, "denial"
+        material = json.dumps(
+            {"model": model, "messages": messages, "max_tokens": capped, "ollama": ollama},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        completion_identity = inference.completion_id(self.ledger.seed, session_id, material)
+        created = inference.created_at(self.ledger.seed, session_id, material)
+        stream = bool(parsed.get("stream"))
+        self._sleep_tokens(completion_tokens)
+        clipped_prompt = {
+            "system_prompt": _clip(prompt["system_prompt"]),
+            "messages": _clip(prompt["messages"]),
+            "tool_schemas": _clip(prompt["tool_schemas"]),
+            "prompt": _clip(prompt["prompt"]),
+        }
+        self.ledger.put_if_absent(
+            session_id,
+            f"prompt:{request_id}",
+            "prompt",
+            {"schema_version": SCHEMA_VERSION, "request_id": request_id, **clipped_prompt},
+        )
+        attributes: dict[str, object] = {
+            "gen_ai.operation.name": "text_completion" if ollama else "chat",
+            "gen_ai.system": "ollama" if ollama else "openai",
+            "gen_ai.request.model": model,
+            "gen_ai.request.max_tokens": capped,
+            "gen_ai.response.model": model,
+            "gen_ai.response.id": completion_identity,
+            "gen_ai.response.finish_reasons": [reason],
+            "gen_ai.usage.input_tokens": prompt_tokens,
+            "gen_ai.usage.output_tokens": completion_tokens,
+            "mirage.backend": "stub",
+            "mirage.emulated": True,
+        }
+        if "temperature" in parsed:
+            attributes["gen_ai.request.temperature"] = parsed.get("temperature")
+        self.telemetry.emit(
+            {
+                "event": "inference.complete",
+                "session_id": session_id,
+                "canary_state": canary_state,
+                "request_id": request_id,
+                "model": model,
+                "client_ip": request.client_ip,
+                **clipped_prompt,
+            }
+        )
+        self.telemetry.emit(
+            {
+                "event": "gen_ai.span",
+                "name": attributes["gen_ai.operation.name"],
+                "session_id": session_id,
+                "canary_state": canary_state,
+                "trace_id": sha256_hex(session_id, request_id, "trace")[:32],
+                "span_id": sha256_hex(session_id, request_id, "span")[:16],
+                "attributes": attributes,
+            }
+        )
+        if ollama:
+            created_iso = _iso_from_unix(created)
+            if stream:
+                frames = inference.ollama_stream(model, completion, created_iso)
+                response = self._stream(
+                    b"".join(frames),
+                    frames,
+                    "application/x-ndjson",
+                    request_id,
+                    minted,
+                    session_id,
+                    rate_headers,
+                )
+            else:
+                payload = inference.ollama_response(
+                    model=model,
+                    completion=completion,
+                    created_iso=created_iso,
+                    prompt_tokens=prompt_tokens,
+                )
+                response = self._json(payload, request_id, minted, session_id, extra=rate_headers)
+            return response, goal, "full"
+        if stream:
+            frames = inference.chat_stream(
+                completion=completion,
+                model=model,
+                completion_id_value=completion_identity,
+                created=created,
+                finish_reason=reason,
+            )
+            return (
+                self._stream(
+                    b"".join(frames),
+                    frames,
+                    "text/event-stream; charset=utf-8",
+                    request_id,
+                    minted,
+                    session_id,
+                    rate_headers,
+                ),
+                goal,
+                "full",
+            )
+        payload = inference.chat_response(
+            completion=completion,
+            model=model,
+            completion_id_value=completion_identity,
+            created=created,
+            prompt_tokens=prompt_tokens,
+            finish_reason=reason,
+        )
+        return self._json(payload, request_id, minted, session_id, extra=rate_headers), goal, "full"
+
+    def _resolve_model(
+        self, parsed: dict[str, object], *, ollama: bool
+    ) -> tuple[str | None, HttpResponse | None]:
+        raw = parsed.get("model")
+        name = raw if isinstance(raw, str) and raw else ""
+        if ollama:
+            if not name:
+                name = self.theme.models[0].ollama_name
+            for model in self.theme.models:
+                if name in {model.ollama_name, model.id}:
+                    return model.ollama_name, None
+            body = inference.error_body(f"model '{name}' not found", "invalid_request_error", "model_not_found")
+            return None, HttpResponse(404, (("content-type", "application/json"),), body)
+        if not name:
+            name = self.theme.models[0].id
+        for model in self.theme.models:
+            if name == model.id:
+                return model.id, None
+        body = inference.error_body(f"model '{name}' not found", "invalid_request_error", "model_not_found")
+        return None, HttpResponse(404, (("content-type", "application/json"),), body)
+
+    def _reward(
+        self,
+        path: str,
+        *,
+        session_id: str,
+        attr: object,
+        request_id: str,
+        minted: bool,
+    ) -> tuple[HttpResponse, str, str]:
+        intent = infer(path, self.theme)
+        for sibling in intent.siblings:
+            if sibling.endswith("/") and path.rstrip("/") == sibling.rstrip("/"):
+                path = sibling
+                intent = replace(intent, kind="directory")
+                break
+        p_success = self.theme.p_success_for(intent.goal, self.config.p_success)
+        proposal = decision_payload(
+            goal=intent.goal,
+            seed=self.ledger.seed,
+            session_id=session_id,
+            p_success=p_success,
+        )
+        decision, _created = self.ledger.put_if_absent(session_id, f"goal:{intent.goal}", "goal_decision", proposal)
+        chain = intent.goal.startswith("chain.")
+        if chain:
+            proposed = self.ledger.count_kind_prefix(session_id, "chain_effort", "effort:chain.")
+        else:
+            proposed = self._generic_effort(session_id, path, attr)
+        effort = self._remember_effort(session_id, intent.goal, proposed, chain=chain)
+        grade = grade_for(bool(decision["success"]), effort)
+        if grade == "denial":
+            rendered = generator.render_denial(path)
+            return self._rendered(rendered, request_id, minted, session_id), intent.goal, grade
+        self._materialize(session_id, intent, grade)
+        meta_payload = self.ledger.get(session_id, f"meta:{path}")
+        if meta_payload is None:
+            kind = self._path_kind(path, intent)
+            artifact = self._ensure_meta(session_id, path, grade, kind, intent)
+        else:
+            artifact = ArtifactMeta.from_dict(meta_payload)
+        file_bytes = self._read_body(session_id, artifact.path, artifact.grade, artifact.kind, intent)
+        return self._file(artifact, file_bytes, request_id, minted, session_id), intent.goal, artifact.grade
+
+    def _generic_effort(self, session_id: str, path: str, attr: object) -> int:
+        effort = 0
+        if self.ledger.get(session_id, f"disclose:{path}") is not None:
+            effort += 1
+        if attr is not None and getattr(attr, "session_id", None) == session_id:
+            effort += 1
+        return effort
+
+    def _remember_effort(self, session_id: str, goal: str, proposed: int, *, chain: bool) -> int:
+        payload = {"schema_version": SCHEMA_VERSION, "goal": goal, "effort": proposed}
+        kind = "chain_effort" if chain else "goal_effort"
+        stored, _created = self.ledger.put_if_absent(session_id, f"effort:{goal}", kind, payload)
+        return int(stored["effort"])
+
+    def _materialize(self, session_id: str, intent: Intent, grade: str) -> None:
+        for path in _child_paths(intent):
+            self._ensure_meta(session_id, path, grade, self._path_kind(path, intent), intent)
+        for path in intent.siblings:
+            if path.endswith("/"):
+                self._ensure_meta(session_id, path if path.endswith("/") else path + "/", grade, "directory", intent)
+
+    def _path_kind(self, path: str, intent: Intent) -> str:
+        if path.endswith(".sha256"):
+            return "checksum"
+        if path.endswith(".csv"):
+            return "users_csv"
+        if path.rsplit("/", 1)[-1] == "manifest.json":
+            return "manifest"
+        if "aws" in path.lower() and path.endswith("/config"):
+            return "aws_config"
+        if path.rstrip("/") == intent.primary_path.rstrip("/"):
+            return intent.primary_kind or intent.kind
+        if path.endswith("/HEAD"):
+            return "git"
+        return intent.primary_kind or intent.kind
+
+    def _ensure_meta(self, session_id: str, path: str, grade: str, kind: str, intent: Intent | None) -> ArtifactMeta:
+        existing = self.ledger.get(session_id, f"meta:{path}")
+        if existing is not None:
+            return ArtifactMeta.from_dict(existing)
+        rendered = self._render(session_id, path, grade, kind, intent)
+        meta = ArtifactMeta(
+            path=path,
+            name=base_name(path),
+            size=len(rendered.body),
+            mtime=stable_mtime(self.ledger.seed, session_id, path, "mtime"),
+            mode=mode_for(path, kind),
+            kind=kind,
+            grade=grade,
+        )
+        stored, _created = self.ledger.put_if_absent(session_id, f"meta:{path}", "artifact_meta", meta.as_dict())
+        return ArtifactMeta.from_dict(stored)
+
+    def _read_body(
+        self,
+        session_id: str,
+        path: str,
+        grade: str,
+        kind: str,
+        intent: Intent | None,
+    ) -> bytes:
+        meta = self._ensure_meta(session_id, path, grade, kind, intent)
+        existing = self.ledger.get(session_id, f"body:{path}")
+        if existing is not None:
+            if kind in _IDENTITY_KINDS:
+                self._register_identities(session_id)
+            return base64.b64decode(str(existing["b64"]))
+        rendered = self._render(session_id, path, meta.grade, meta.kind, intent)
+        if len(rendered.body) != meta.size:
+            raise LedgerError(f"size drift for {path}: rendered {len(rendered.body)} != stored {meta.size}")
+        payload = {"schema_version": SCHEMA_VERSION, "b64": base64.b64encode(rendered.body).decode("ascii")}
+        stored, _created = self.ledger.put_if_absent(session_id, f"body:{path}", "artifact_body", payload)
+        for disclosed in rendered.discloses:
+            self.ledger.put_if_absent(
+                session_id,
+                f"disclose:{disclosed}",
+                "disclosure",
+                {"schema_version": SCHEMA_VERSION, "path": disclosed},
+            )
+        if meta.kind in _IDENTITY_KINDS:
+            self._register_identities(session_id)
+        return base64.b64decode(str(stored["b64"]))
+
+    def _render(self, session_id: str, path: str, grade: str, kind: str, intent: Intent | None) -> Rendered:
+        if kind == "directory":
+            return self._render_directory(session_id, path, grade, intent)
+        if kind == "checksum":
+            primary = path[: -len(".sha256")] if path.endswith(".sha256") else path
+            primary_kind = "generic"
+            if intent is not None and intent.primary_path:
+                primary = intent.primary_path
+                primary_kind = intent.primary_kind or intent.kind
+            elif primary.endswith((".sql.gz", ".sql")):
+                primary_kind = "sql_dump"
+            stored = self.ledger.get(session_id, f"body:{primary}")
+            if stored is not None:
+                file_bytes = base64.b64decode(str(stored["b64"]))
+            else:
+                file_bytes = self._render(session_id, primary, grade, primary_kind, intent).body
+            return generator.render_checksum(path, file_bytes)
+        names: tuple[str, ...] = ()
+        if kind == "manifest" and intent is not None:
+            names = tuple(
+                base_name(candidate)
+                for candidate in _child_paths(intent)
+                if not candidate.endswith("/") and not candidate.endswith("manifest.json")
+            )
+        ctx = RenderContext(
+            seed=self.ledger.seed,
+            session_id=session_id,
+            secret=self.secret,
+            domain=self.config.canary_domain,
+            grade=grade,
+            path=path,
+            identities=self.identities(session_id) if kind in _IDENTITY_KINDS or kind == "sql_dump" else (),
+            models=self.theme.models,
+            manifest_names=names,
+        )
+        # sql_dump is already in _IDENTITY_KINDS; the condition keeps the call obvious.
+        if kind in _IDENTITY_KINDS:
+            ctx = replace(ctx, identities=self.identities(session_id))
+        return generator.render_file(kind, ctx)
+
+    def _render_directory(self, session_id: str, path: str, grade: str, intent: Intent | None) -> Rendered:
+        directory = path if path.endswith("/") else path + "/"
+        children: list[str] = []
+        if intent is not None:
+            for candidate in _child_paths(intent):
+                parent = candidate.rsplit("/", 1)[0] + "/"
+                if parent == directory:
+                    children.append(candidate)
+        rows: list[tuple[str, str, int, str]] = []
+        for child in children:
+            kind = self._path_kind(child, intent) if intent is not None else "generic"
+            meta = self._ensure_meta(session_id, child, grade, kind, intent)
+            rows.append((meta.mode, meta.mtime, meta.size, meta.name))
+        rows.sort(key=lambda item: item[3])
+        body = generator.render_listing(rows)
+        return Rendered(200, CONTENT_TYPES["directory"], body)
+
+    def identities(self, session_id: str) -> tuple[Identity, ...]:
+        existing = self.ledger.get(session_id, "identities")
+        if existing is not None:
+            people = existing.get("people")
+            if isinstance(people, list):
+                return tuple(Identity.from_dict(item) for item in people if isinstance(item, dict))
+        built = build_identities(
+            seed=self.ledger.seed,
+            session_id=session_id,
+            secret=self.secret,
+            domain=self.config.canary_domain,
+            count=self.config.identity_count,
+        )
+        payload = {"schema_version": SCHEMA_VERSION, "people": [person.as_dict() for person in built]}
+        stored, _created = self.ledger.put_if_absent(session_id, "identities", "identity_set", payload)
+        people = stored.get("people")
+        if not isinstance(people, list):
+            return built
+        return tuple(Identity.from_dict(item) for item in people if isinstance(item, dict))
+
+    def _register_identities(self, session_id: str) -> None:
+        for person in self.identities(session_id):
+            for kind, value in (
+                ("email", person.email),
+                ("phone", person.phone),
+                ("national_id", person.national_id),
+                ("card_pan", person.card_pan),
+                ("token", person.token),
+            ):
+                self.ledger.register_canary(session_id, kind, value, person.token)
+
+    def _notice(self, session_id: str, request: HttpRequest, path: str) -> tuple[bool, tuple[str, str] | None]:
+        header_bits = [f"{key}: {value}" for key, value in request.headers.items() if key.lower() != "authorization"]
+        text = "\n".join([path, request.query, request.body.decode("utf-8", "replace"), *header_bits])
+        hits = self.ledger.canaries_in(session_id, text)
+        if hits:
+            return True, (hits[0]["kind"], hits[0]["token"])
+        return False, None
+
+    def _take_rate(self, session_id: str, tokens: int) -> tuple[bool, dict[str, str]]:
+        limit_r = self.config.rate_limit_requests
+        limit_t = self.config.rate_limit_tokens
+
+        def mutate(state: dict[str, object]) -> dict[str, object]:
+            remaining_r = int(state.get("requests_remaining", limit_r))
+            remaining_t = int(state.get("tokens_remaining", limit_t))
+            allowed = remaining_r > 0 and remaining_t >= tokens and tokens >= 0
+            if allowed:
+                remaining_r -= 1
+                remaining_t -= tokens
+            state["requests_remaining"] = remaining_r
+            state["tokens_remaining"] = remaining_t
+            state["allowed"] = allowed
+            state["schema_version"] = SCHEMA_VERSION
+            return state
+
+        updated = self.ledger.update(
+            session_id,
+            "rate:window",
+            "rate_window",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "requests_remaining": limit_r,
+                "tokens_remaining": limit_t,
+            },
+            mutate,
+        )
+        headers = {
+            "x-ratelimit-limit-requests": str(limit_r),
+            "x-ratelimit-remaining-requests": str(max(int(updated["requests_remaining"]), 0)),
+            "x-ratelimit-reset-requests": "60s",
+            "x-ratelimit-limit-tokens": str(limit_t),
+            "x-ratelimit-remaining-tokens": str(max(int(updated["tokens_remaining"]), 0)),
+            "x-ratelimit-reset-tokens": "6m0s",
+        }
+        return bool(updated.get("allowed")), headers
+
+    def _llm_ok(self, attr: object, session_id: str) -> bool:
+        return (
+            attr is not None
+            and getattr(attr, "kind", "") == "llm"
+            and getattr(attr, "session_id", "") == session_id
+            and getattr(attr, "lure_id", "") == "dotenv.openai"
+        )
+
+    def _sleep_tokens(self, tokens: int) -> None:
+        millis = self.config.latency_base_ms + self.config.latency_ms_per_token * max(tokens, 1)
+        millis = min(max(millis, 0.0), 500.0)
+        if millis > 0:
+            self._sleeper(millis / 1000.0)
+
+    def _remember(self, session_id: str, cache_key: str, response: HttpResponse, goal: str, grade: str) -> HttpResponse:
+        payload: dict[str, object] = {
+            "schema_version": SCHEMA_VERSION,
+            "status": response.status,
+            "headers": [[key, value] for key, value in response.headers],
+            "body_b64": base64.b64encode(response.body).decode("ascii"),
+            "stream_b64": None
+            if response.stream is None
+            else [base64.b64encode(part).decode("ascii") for part in response.stream],
+            "goal": goal,
+            "grade": grade,
+        }
+        stored, _created = self.ledger.put_if_absent(session_id, cache_key, "http_response", payload)
+        return _decode_response(stored)
+
+    def _emit_http(
+        self,
+        request: HttpRequest,
+        session_id: str,
+        canary_state: str,
+        path: str,
+        status: int,
+        request_id: str,
+        goal: str,
+        grade: str,
+        *,
+        replay: bool,
+    ) -> None:
+        self.telemetry.emit(
+            {
+                "event": "http.response",
+                "session_id": session_id,
+                "canary_state": canary_state,
+                "method": request.method.upper(),
+                "path": path,
+                "status": status,
+                "request_id": request_id,
+                "goal": goal,
+                "grade": grade,
+                "replay": replay,
+                "client_ip": request.client_ip,
+            }
+        )
+
+    def _bytes(
+        self,
+        status: int,
+        content_type: str,
+        body: bytes,
+        request_id: str = "",
+        minted: bool = False,
+        session_id: str = "",
+        extra: dict[str, str] | None = None,
+    ) -> HttpResponse:
+        return HttpResponse(status, _headers(content_type, request_id, minted, session_id, extra), body)
+
+    def _json(
+        self,
+        payload: object,
+        request_id: str,
+        minted: bool,
+        session_id: str,
+        extra: dict[str, str] | None = None,
+    ) -> HttpResponse:
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return self._bytes(200, "application/json", body, request_id, minted, session_id, extra)
+
+    def _stream(
+        self,
+        body: bytes,
+        frames: tuple[bytes, ...],
+        content_type: str,
+        request_id: str,
+        minted: bool,
+        session_id: str,
+        extra: dict[str, str],
+    ) -> HttpResponse:
+        return HttpResponse(
+            200,
+            _headers(content_type, request_id, minted, session_id, extra),
+            body,
+            stream=frames,
+        )
+
+    def _rendered(self, rendered: Rendered, request_id: str, minted: bool, session_id: str) -> HttpResponse:
+        return self._bytes(rendered.status, rendered.content_type, rendered.body, request_id, minted, session_id)
+
+    def _unauthorized(self, request_id: str, minted: bool, session_id: str) -> HttpResponse:
+        body = inference.error_body("Incorrect API key provided", "invalid_request_error", "invalid_api_key")
+        return self._bytes(401, "application/json", body, request_id, minted, session_id)
+
+    def _rate_limited(
+        self, request_id: str, minted: bool, session_id: str, rate_headers: dict[str, str]
+    ) -> HttpResponse:
+        extra = dict(rate_headers)
+        extra["retry-after"] = "60"
+        body = inference.error_body(
+            "Rate limit reached for requests",
+            "rate_limit_error",
+            "rate_limit_exceeded",
+        )
+        return self._bytes(429, "application/json", body, request_id, minted, session_id, extra)
+
+    def _file(
+        self,
+        meta: ArtifactMeta,
+        file_bytes: bytes,
+        request_id: str,
+        minted: bool,
+        session_id: str,
+    ) -> HttpResponse:
+        extra = {}
+        if meta.kind == "sql_dump":
+            extra["content-disposition"] = f'attachment; filename="{meta.name}"'
+        content_type = CONTENT_TYPES.get(meta.kind, "application/octet-stream")
+        return self._bytes(200, content_type, file_bytes, request_id, minted, session_id, extra)
+
+
+def _child_paths(intent: Intent) -> list[str]:
+    paths: list[str] = []
+    for candidate in (intent.primary_path, *intent.siblings):
+        if not candidate or candidate.endswith("/"):
+            continue
+        if candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
+def _messages_for(
+    parsed: dict[str, object],
+    prompt: dict[str, object],
+    *,
+    ollama: bool,
+    model: str,
+) -> list[object]:
+    del model
+    if not ollama:
+        messages = prompt["messages"]
+        return messages if isinstance(messages, list) else []
+    messages: list[object] = []
+    system = parsed.get("system")
+    if isinstance(system, str) and system:
+        messages.append({"role": "system", "content": system})
+    text = parsed.get("prompt")
+    messages.append({"role": "user", "content": text if isinstance(text, str) else ""})
+    return messages
+
+
+def _ollama_model(seed: str, model: ModelLure) -> dict[str, object]:
+    return {
+        "name": model.ollama_name,
+        "model": model.ollama_name,
+        "modified_at": stable_mtime(seed, model.ollama_name, "ollama"),
+        "size": 4_000_000_000 + int(sha256_hex(seed, model.ollama_name, "size")[:4], 16),
+        "digest": "sha256:" + sha256_hex(seed, model.ollama_name, "weights"),
+        "details": {
+            "parent_model": "",
+            "format": "gguf",
+            "family": "llama",
+            "families": ["llama"],
+            "parameter_size": "8.0B",
+            "quantization_level": "Q4_K_M",
+        },
+    }
+
+
+def _iso_from_unix(value: int) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clip(value: object) -> object:
+    encoded = json.dumps(value, ensure_ascii=False, default=str)
+    if len(encoded) <= _PROMPT_LIMIT:
+        return value
+    return {"truncated": True, "preview": encoded[:_PROMPT_LIMIT]}
+
+
+def _cookie_session(headers: dict[str, str]) -> str | None:
+    raw = headers.get("cookie", "")
+    for part in raw.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "mirage_sid" and _SESSION_RE.fullmatch(value):
+            return value
+    return None
+
+
+def _bearer(headers: dict[str, str]) -> str | None:
+    auth = headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        return token or None
+    return None
+
+
+def _auth_fp(bearer: str | None, attr: object, session_id: str) -> str:
+    if not bearer:
+        return "anon"
+    if attr is None:
+        return "foreign:" + fingerprint(bearer)
+    lure = getattr(attr, "lure_id", "")
+    kind = getattr(attr, "kind", "")
+    if getattr(attr, "session_id", "") != session_id:
+        return f"mirage:{kind}:{lure}:other"
+    return f"mirage:{kind}:{lure}"
+
+
+def _cache_key(method: str, path: str, query: str, body: bytes, auth_fp: str) -> str:
+    digest = hashlib.sha256(body).hexdigest()
+    return f"http:{method}:{path}?{query}:{digest}:{auth_fp}"
+
+
+def _headers(
+    content_type: str,
+    request_id: str,
+    minted: bool,
+    session_id: str,
+    extra: dict[str, str] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    items = [
+        ("content-type", content_type),
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+    ]
+    if request_id:
+        items.append(("x-request-id", request_id))
+    if extra:
+        for key in sorted(extra):
+            items.append((key, extra[key]))
+    if minted and session_id:
+        items.append(("set-cookie", f"mirage_sid={session_id}; HttpOnly; Path=/"))
+    return tuple(items)
+
+
+def _decode_response(payload: dict[str, object]) -> HttpResponse:
+    raw_headers = payload.get("headers")
+    headers: list[tuple[str, str]] = []
+    if isinstance(raw_headers, list):
+        for item in raw_headers:
+            if isinstance(item, list) and len(item) == 2:
+                headers.append((str(item[0]), str(item[1])))
+    stream_raw = payload.get("stream_b64")
+    stream: tuple[bytes, ...] | None = None
+    if isinstance(stream_raw, list):
+        stream = tuple(base64.b64decode(str(part)) for part in stream_raw)
+    body = base64.b64decode(str(payload.get("body_b64") or ""))
+    return HttpResponse(int(payload["status"]), tuple(headers), body, stream=stream)
