@@ -94,7 +94,7 @@ def _handler_class(engine: Engine) -> type[BaseHTTPRequestHandler]:
 def running(engine: Engine, host: str = "127.0.0.1", port: int = 0) -> Iterator[FrontServer]:
     """Serve `engine` until the context exits. `port` 0 asks the OS for a free port."""
 
-    assert_loopback(host)
+    assert_loopback(host, in_container=engine.config.in_container)
     server = FrontServer((host, port), _handler_class(engine))
     thread = threading.Thread(target=server.serve_forever, name="mirage-http", daemon=True)
     thread.start()
@@ -107,7 +107,7 @@ def running(engine: Engine, host: str = "127.0.0.1", port: int = 0) -> Iterator[
 
 
 def serve(engine: Engine, host: str, port: int) -> None:
-    assert_loopback(host)
+    assert_loopback(host, in_container=engine.config.in_container)
     server = FrontServer((host, port), _handler_class(engine))
     try:
         server.serve_forever()

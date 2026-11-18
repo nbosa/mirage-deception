@@ -65,7 +65,7 @@ def _handle_client(conn: socket.socket, engine: Engine) -> None:
 def running_shell(engine: Engine, host: str = "127.0.0.1", port: int = 0) -> Iterator[socket.socket]:
     """Accept line-shell clients until the context exits."""
 
-    assert_loopback(host)
+    assert_loopback(host, in_container=engine.config.in_container)
     server = socket.socket(socket.AF_INET if host != "::1" else socket.AF_INET6, socket.SOCK_STREAM)
     if host == "::1":
         server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -96,7 +96,7 @@ def running_shell(engine: Engine, host: str = "127.0.0.1", port: int = 0) -> Ite
 
 
 def serve_shell(engine: Engine, host: str, port: int) -> None:
-    assert_loopback(host)
+    assert_loopback(host, in_container=engine.config.in_container)
     with running_shell(engine, host, port) as server:
         bound = server.getsockname()
         print(f"mirage shell listening on {bound[0]}:{bound[1]}", flush=True)

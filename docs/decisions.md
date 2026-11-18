@@ -22,7 +22,7 @@ Choices that the Phase 0–2 scope left open, and what this tree does.
 
 10. **Synthetic PII.** Default mail domain `canary.invalid`. Other domains must end in `.invalid`, `.example`, `.test`, or `.localhost`, unless `MIRAGE_CANARY_DOMAIN_I_CONTROL=1`. Phones are `+1-555-01xx`. Cards are 16 digits on BIN `411111` with a real Luhn digit. Thai IDs use the official weights and then the wrong check digit. Names are a fixed list of placeholder compounds, not a scraped directory.
 
-11. **Bind.** Only `127.0.0.1` and `::1`. `0.0.0.0` raises. There is no public-deploy config.
+11. **Bind.** Only `127.0.0.1` and `::1`, unless `MIRAGE_IN_CONTAINER=1`, in which case `0.0.0.0` is also allowed so a container can receive forwarded connections. The compose file publishes `127.0.0.1:8741`, `127.0.0.1:8742`, and `127.0.0.1:8743` only. Other addresses still raise.
 
 12. **OpenTelemetry.** Spans are always appended to the JSONL with GenAI semantic-convention attributes (`gen_ai.system` is `openai` or `ollama` for the API shape, plus `mirage.emulated=true`). Export is off by default. `otlp` posts JSON only when an endpoint is set, and a failed post does not fail the request.
 

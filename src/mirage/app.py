@@ -67,6 +67,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     engine = build_app(config)
+    if config.in_container:
+        threading.Thread(
+            target=serve_shell,
+            args=(engine, config.host, config.shell_port),
+            name="mirage-shell",
+            daemon=True,
+        ).start()
+        print(f"mirage shell on {config.host}:{config.shell_port}", flush=True)
     if config.admin_token:
         threading.Thread(target=serve_admin, args=(engine, config), name="mirage-admin", daemon=True).start()
         print(f"mirage admin on http://{config.host}:{config.admin_port}", flush=True)

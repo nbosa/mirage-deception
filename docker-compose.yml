@@ -1,0 +1,45 @@
+# Local container for Mirage. Ports are published on the host loopback only.
+# MIRAGE_IN_CONTAINER=1 lets the process bind 0.0.0.0 inside the network
+# namespace so Docker can forward those ports. Do not change the host side
+# of the mappings below to 0.0.0.0.
+
+services:
+  mirage:
+    build: .
+    image: mirage:local
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${MIRAGE_VOLUME:-mirage-data}:/var/lib/mirage
+    ports:
+      - "127.0.0.1:8741:8741"
+      - "127.0.0.1:8742:8742"
+      - "127.0.0.1:8743:8743"
+    environment:
+      MIRAGE_IN_CONTAINER: "1"
+      MIRAGE_HOST: 0.0.0.0
+      MIRAGE_LEDGER: /var/lib/mirage/ledger.sqlite
+      MIRAGE_TELEMETRY: /var/lib/mirage/events.jsonl
+      MIRAGE_CONTENT_BACKEND: ${MIRAGE_CONTENT_BACKEND:-template}
+      MIRAGE_LLM_BASE_URL: ${MIRAGE_LLM_BASE_URL:-}
+      MIRAGE_LLM_MODEL: ${MIRAGE_LLM_MODEL:-}
+      MIRAGE_LLM_API_KEY: ${MIRAGE_LLM_API_KEY:-}
+      MIRAGE_LLM_TIMEOUT_MS: ${MIRAGE_LLM_TIMEOUT_MS:-4000}
+      MIRAGE_LLM_MAX_TOKENS: ${MIRAGE_LLM_MAX_TOKENS:-256}
+      MIRAGE_LURE_MAX_TOKENS: ${MIRAGE_LURE_MAX_TOKENS:-48}
+      MIRAGE_ADMIN_TOKEN: ${MIRAGE_ADMIN_TOKEN:?Set MIRAGE_ADMIN_TOKEN}
+      MIRAGE_SEED: ${MIRAGE_SEED:-mirage-local-seed}
+      MIRAGE_HMAC_SECRET: ${MIRAGE_HMAC_SECRET:-mirage-local-hmac-not-for-production}
+      MIRAGE_P_SUCCESS: ${MIRAGE_P_SUCCESS:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8741/health', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  mirage-data:

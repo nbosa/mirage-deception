@@ -30,4 +30,4 @@
 
 ## Deferred
 
-**MCP and RAG themes**, a self-play benchmark that drives a real agent, agent fingerprinting, adaptive difficulty, and any non-loopback deployment. No Docker, compose, reverse-proxy, or cloud config is included. Put your own tunnel in front of the admin port if you need to view it remotely.
+**MCP and RAG themes**, a self-play benchmark that drives a real agent, agent fingerprinting, adaptive difficulty, and any non-loopback deployment. A local Dockerfile and compose file run the three listeners and publish them on the host's `127.0.0.1` only. There is no reverse-proxy or cloud config. Put your own tunnel in front of that loopback port if you need to view the admin UI remotely.

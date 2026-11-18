@@ -35,11 +35,23 @@ class CanaryDomainError(ValueError):
     """Raised when synthetic email would use a domain we do not control."""
 
 
-def assert_loopback(host: str) -> None:
-    if host not in LOOPBACK_HOSTS:
-        raise UnsafeBindError(
-            f"refusing to bind {host!r}; Mirage listens on 127.0.0.1 or ::1 only"
-        )
+def assert_loopback(host: str, *, in_container: bool = False) -> None:
+    """Refuse a non-loopback listen address.
+
+    ``0.0.0.0`` is allowed only when ``in_container`` is true, which is set from
+    ``MIRAGE_IN_CONTAINER=1``. That flag exists so a container can accept
+    connections that Docker forwards. It does not publish the port on the host.
+    Any other non-loopback address is still refused.
+    """
+
+    if host in LOOPBACK_HOSTS:
+        return
+    if in_container and host == "0.0.0.0":
+        return
+    raise UnsafeBindError(
+        f"refusing to bind {host!r}; Mirage listens on 127.0.0.1 or ::1 only"
+        + ("; 0.0.0.0 requires MIRAGE_IN_CONTAINER=1" if host == "0.0.0.0" else "")
+    )
 
 
 def assert_canary_domain(domain: str, *, acknowledged: bool) -> None:
@@ -88,10 +100,11 @@ class Config:
     llm_timeout_ms: int = 4000
     llm_max_tokens: int = 256
     lure_max_tokens: int = 48
+    in_container: bool = False
     theme_path: str = ""
 
     def validate(self) -> None:
-        assert_loopback(self.host)
+        assert_loopback(self.host, in_container=self.in_container)
         if not self.seed:
             raise ValueError("seed must be non-empty")
         if not self.hmac_secret:
@@ -169,6 +182,7 @@ class Config:
             llm_timeout_ms=int(pick("MIRAGE_LLM_TIMEOUT_MS", "4000")),
             llm_max_tokens=int(pick("MIRAGE_LLM_MAX_TOKENS", "256")),
             lure_max_tokens=int(pick("MIRAGE_LURE_MAX_TOKENS", "48")),
+            in_container=pick("MIRAGE_IN_CONTAINER", "") == "1",
             theme_path=pick("MIRAGE_THEME", ""),
         )
         config.validate()

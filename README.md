@@ -24,7 +24,7 @@ Mirage เป็นระบบลวงเชิงรับสำหรับ�
 - No third-party targets: not a vendor, not a neighbor, not a network you do not administer.
 - No hack-back: do not scan, exploit, or contact whatever connected.
 - No proxying `/v1` or `/api` to OpenAI, Anthropic, Google, Ollama on another host, or any other provider. The stub backend is the backend.
-- No public deployment. Phase 5 is not in this tree. There is no Docker publish, no reverse proxy, and no cloud config. Binding `0.0.0.0` raises.
+- No public deployment. Do not publish Mirage on `0.0.0.0`. Outside a container, binding `0.0.0.0` raises. `MIRAGE_IN_CONTAINER=1` is the only override, and it exists so Docker can forward ports. The compose file publishes those ports on `127.0.0.1` only.
 
 ห้ามฟิชชิงจริง ห้ามเล็งเป้าหมายบุคคลที่สาม ห้าม hack-back ห้ามต่อออกไปยังผู้ให้บริการโมเดลจริง
 
@@ -97,6 +97,42 @@ PYTHONPATH=src python3 -m mirage
 That also prints `mirage admin on http://127.0.0.1:8743`. Open that URL, paste the token, and use Live for the SSE stream or History for search. A session id in the table opens its replay timeline. History filters are `session`, `goal`, `canary` (`before_notice`, `after_notice`, or `transition`), `since`, `until`, and `q`.
 
 The admin port binds to loopback only. To view it from another machine, point your own reverse proxy or SSH tunnel at `127.0.0.1:8743`. This tree does not ship that proxy.
+
+Docker runs the gateway, the shell listener, and the dashboard in one container. The image does not contain an admin token or an LLM key. Template mode stays the default. Inside the container the process binds `0.0.0.0` because `MIRAGE_IN_CONTAINER=1` is set; the compose file publishes the ports on the host loopback only.
+
+```bash
+export MIRAGE_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+# optional, still template mode unless you set MIRAGE_CONTENT_BACKEND=openai
+# export MIRAGE_LLM_BASE_URL=http://host.docker.internal:11434/v1
+# export MIRAGE_LLM_MODEL=local-model
+# export MIRAGE_LLM_API_KEY=operator-key
+docker compose up --build
+```
+
+Then, from the host:
+
+```bash
+curl -sS -H 'X-Mirage-Session: demo' http://127.0.0.1:8741/health
+printf 'session demo\nwhoami\n' | nc 127.0.0.1 8742
+```
+
+Open `http://127.0.0.1:8743/` and paste `MIRAGE_ADMIN_TOKEN`. Ledger and JSONL logs are on the `mirage-data` volume, mounted at `/var/lib/mirage` in the container.
+
+To run the self-play harness against that container, point it at the published ports and give the container the harness seed. Stop the compose stack first if it is already using the default seed.
+
+```bash
+export MIRAGE_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+export MIRAGE_P_SUCCESS=1
+export MIRAGE_SEED=selfplay-seed
+export MIRAGE_HMAC_SECRET=selfplay-hmac-secret
+export MIRAGE_VOLUME=/tmp/mirage-selfplay
+mkdir -p "$MIRAGE_VOLUME"
+docker compose up --build -d
+PYTHONPATH=src python3 -m mirage.selfplay \
+  --against 127.0.0.1:8741 \
+  --shell 127.0.0.1:8742 \
+  --telemetry "$MIRAGE_VOLUME/events.jsonl"
+```
 
 A short HTTP walk, after the gateway is up:
 

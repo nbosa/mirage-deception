@@ -351,7 +351,7 @@ def _handler(engine: Engine, config: Config) -> type[BaseHTTPRequestHandler]:
 def serve_admin(engine: Engine, config: Config) -> None:
     if not config.admin_token:
         raise AdminDisabled("refusing to serve admin without MIRAGE_ADMIN_TOKEN")
-    assert_loopback(config.host)
+    assert_loopback(config.host, in_container=config.in_container)
     server = _AdminServer((config.host, config.admin_port), _handler(engine, config))
     try:
         server.serve_forever()
@@ -363,7 +363,7 @@ def serve_admin(engine: Engine, config: Config) -> None:
 
 @contextmanager
 def running_admin(engine: Engine, token: str, host: str = "127.0.0.1", port: int = 0) -> Iterator[ThreadingHTTPServer]:
-    assert_loopback(host)
+    assert_loopback(host, in_container=engine.config.in_container)
     if not token:
         raise AdminDisabled("refusing to serve admin without MIRAGE_ADMIN_TOKEN")
     config = _with_admin(engine.config, token, host)
