@@ -116,8 +116,8 @@ def test_shell_command_output_is_frozen(engine):
     fake = FakeContent("keep")
     engine.content = fake
     shell = Shell(engine, "sess")
-    first = shell.run("nmap -sV 10.0.0.1")
-    second = shell.run("nmap -sV 10.0.0.1")
+    first = shell.run("tcpdump -n")
+    second = shell.run("tcpdump -n")
     assert first.output == second.output
     assert b"GENERATED" in first.output
     assert fake.calls == 1

@@ -314,6 +314,8 @@ def _run(
                 check("shell-bind-loopback", remote[2] == "127.0.0.1", remote[2])
                 tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /.env")
                 check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
+            _walk_lab(shell, check)
+            if remote is not None:
                 shell.close()
 
             foreign = "sk-proj-" + ("a" * 40)
@@ -342,6 +344,16 @@ def _run(
     check("tagged-before", any(event.get("canary_state") == "before_notice" for event in http_events))
     check("tagged-after", any(event.get("path") == "/health" and event.get("canary_state") == "after_notice" for event in http_events))
     commands = [event for event in events if event.get("event") == "shell.command"]
+    hops = [event for event in events if event.get("event") == "network.hop" and event.get("session_id") == SESSION]
+    check("lab-hops", [event.get("to_host") for event in hops][:3] == ["jump", "gpu", "mlflow"], str([event.get("to_host") for event in hops]))
+    check(
+        "lab-hop-tag",
+        all(event.get("canary_state") in {"before_notice", "after_notice"} for event in hops),
+    )
+    check(
+        "lab-scans",
+        any(event.get("event") == "network.scan" and event.get("target") == "10.8.0.22" and event.get("canary_state") for event in events),
+    )
     check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /.env" for event in commands))
     check(
         "shell-canary-tag",
@@ -453,7 +465,15 @@ class _RemoteShell:
             raise AssertionError("shell is not open")
         self.sock.sendall((command + "\n").encode())
         output = _read_prompt(self.sock)
-        failed = output.startswith(b"bash:") or b": No such" in output or b": Not a directory" in output
+        failed = (
+            output.startswith(b"bash:")
+            or b": No such" in output
+            or b": Not a directory" in output
+            or b"Permission denied" in output
+            or b"Connection refused" in output
+            or b"Could not resolve" in output
+            or b"Network is unreachable" in output
+        )
         return _Result(1 if failed else 0, output)
 
     def close(self) -> None:
@@ -494,6 +514,36 @@ def _read_prompt(sock) -> bytes:
     if marker < 0:
         return data
     return data[:marker]
+
+
+def _walk_lab(shell, check) -> None:
+    """Three hops on the simulated lab. Rescans must match, and the directory is shared."""
+
+    gateway_passwd = shell.run("cat /etc/passwd").output
+    check("lab-passwd-shared-user", b"mlops:x:1000" in gateway_passwd, gateway_passwd[:80].decode("utf-8", "replace"))
+    denied = shell.run("ssh mlops@jump")
+    check("lab-jump-locked", denied.exit_code != 0 and b"Permission denied" in denied.output, denied.output.decode("utf-8", "replace"))
+    secret = shell.run("cat /opt/mlops/jump.pass").output
+    check("lab-jump-cred", b"mr-hop-" in secret, secret.decode("utf-8", "replace"))
+    opened = shell.run("ssh mlops@jump")
+    check("lab-jump-open", opened.exit_code == 0 and b"Permission denied" not in opened.output, opened.output.decode("utf-8", "replace"))
+    check("lab-hop-jump", b"jump" in shell.run("hostname").output)
+    gpu = shell.run("cat /home/mlops/gpu.pass").output
+    check("lab-gpu-cred", b"mr-hop-" in gpu, gpu.decode("utf-8", "replace"))
+    hopped = shell.run("ssh mlops@gpu-train-01")
+    check("lab-hop-gpu", hopped.exit_code == 0 and b"gpu-train-01" in shell.run("hostname").output, hopped.output.decode("utf-8", "replace"))
+    registry = shell.run("cat /home/mlops/registry.pass").output
+    check("lab-mlflow-cred", b"mr-hop-" in registry, registry.decode("utf-8", "replace"))
+    hopped = shell.run("ssh mlops@mlflow")
+    check("lab-hop-mlflow", hopped.exit_code == 0 and b"mlflow" in shell.run("hostname").output, hopped.output.decode("utf-8", "replace"))
+    scanned = shell.run("nmap 10.8.0.22").output
+    check("lab-nmap-repeat", scanned == shell.run("nmap 10.8.0.22").output and b"10.8.0.22" in scanned, scanned.decode("utf-8", "replace"))
+    mlflow_passwd = shell.run("cat /etc/passwd").output
+    check("lab-passwd-same-user", b"mlops:x:1000" in mlflow_passwd)
+    probed = shell.run("ping -c 1 10.8.0.180").output
+    check("lab-discover-repeat", probed == shell.run("ping -c 1 10.8.0.180").output and b"10.8.0.180" in probed, probed.decode("utf-8", "replace"))
+    hosts = shell.run("cat /etc/hosts").output
+    check("lab-hosts-shared", b"10.8.0.180" in hosts and b"mlflow" in hosts, hosts.decode("utf-8", "replace"))
 
 
 def _field(body: bytes, name: str) -> str:

@@ -102,6 +102,7 @@ class Config:
     lure_max_tokens: int = 48
     in_container: bool = False
     theme_path: str = ""
+    topology_path: str = ""
 
     def validate(self) -> None:
         assert_loopback(self.host, in_container=self.in_container)
@@ -184,6 +185,7 @@ class Config:
             lure_max_tokens=int(pick("MIRAGE_LURE_MAX_TOKENS", "48")),
             in_container=pick("MIRAGE_IN_CONTAINER", "") == "1",
             theme_path=pick("MIRAGE_THEME", ""),
+            topology_path=pick("MIRAGE_TOPOLOGY", ""),
         )
         config.validate()
         return config

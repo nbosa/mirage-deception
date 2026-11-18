@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from mirage.config import Config
 
-_MARKERS = ("sk-int-", "mr-db-", "mr-aws-", "mr-rec-", "MRGE")
+_MARKERS = ("sk-int-", "mr-db-", "mr-aws-", "mr-hop-", "mr-rec-", "MRGE")
 _B32 = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567abcdefghijklmnopqrstuvwxyz")
 _FOREIGN = ("sk-proj-", "sk-ant-", "sk-svcacct-", "sk_live_", "sk_test_", "AKIA", "ASIA", "ghp_", "github_pat_", "xoxb-", "AIza")
 _EMAIL = re.compile(r"[A-Za-z0-9._+-]+@mail-[a-z0-9]+\.[A-Za-z0-9.-]+")

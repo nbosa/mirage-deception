@@ -23,6 +23,7 @@ PREFIXES: tuple[tuple[str, str], ...] = (
     ("sk-int-", "llm"),
     ("mr-db-", "database"),
     ("mr-aws-", "aws_secret"),
+    ("mr-hop-", "hop"),
     ("mr-rec-", "record"),
     ("MRGE", "aws_access_key"),
 )

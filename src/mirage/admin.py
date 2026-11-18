@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from mirage.config import Config, assert_loopback
 from mirage.engine import Engine
+from mirage.network import effective_topology, parse_topology_text, path_for, save_overlay, svg
 from mirage.types import HttpResponse
 
 _COOKIE = "mirage_admin"
@@ -117,7 +118,17 @@ def handle_admin(
     if path.startswith("/sessions/"):
         session_id = urllib.parse.unquote(path[len("/sessions/") :])
         timeline = [event for event in events if str(event.get("session_id") or "") == session_id]
-        return _html(200, _replay_page(session_id, timeline))
+        return _html(200, _replay_page(engine, session_id, timeline))
+    if path == "/topology" and method == "POST":
+        form = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
+        raw = (form.get("document") or [""])[-1]
+        try:
+            save_overlay(engine.ledger, parse_topology_text(raw))
+        except (ValueError, json.JSONDecodeError) as exc:
+            return _html(400, _topology_page(engine, events, error=str(exc), draft=raw))
+        return HttpResponse(303, (("location", "/topology"),), b"")
+    if path == "/topology":
+        return _html(200, _topology_page(engine, events))
     return _html(404, _page("Not found", "<p>That admin page does not exist.</p>", _nav()))
 
 
@@ -132,8 +143,16 @@ def _sessions(events: list[dict[str, object]]) -> list[str]:
 
 def _live_page(events: list[dict[str, object]]) -> str:
     rows = "".join(_row(event) for event in reversed(events))
+    hops = [
+        f"{_esc(str(event.get('session_id') or ''))} {_esc(str(event.get('from_host') or ''))} → {_esc(str(event.get('to_host') or ''))}"
+        for event in events
+        if event.get("event") == "network.hop"
+    ]
+    hop_list = "".join(f"<li>{item}</li>" for item in hops[-12:]) or "<li>No hops yet.</li>"
     body = f"""
-    <p>New events append while this page is open.</p>
+    <p>New events append while this page is open. Movement is a ledger context switch. No packet leaves this process.</p>
+    <h2>Movement</h2>
+    <ul id="hops">{hop_list}</ul>
     <table>
       <thead><tr><th>Time</th><th>Session</th><th>Event</th><th>Canary</th><th>Detail</th></tr></thead>
       <tbody id="rows">{rows}</tbody>
@@ -146,6 +165,11 @@ def _live_page(events: list[dict[str, object]]) -> str:
       const row = document.createElement("tr");
       row.innerHTML = event.html;
       body.prepend(row);
+      if (event.event === "network.hop" && event.from_host) {{
+        const item = document.createElement("li");
+        item.textContent = (event.session_id || "") + " " + event.from_host + " → " + (event.to_host || "");
+        document.getElementById("hops").prepend(item);
+      }}
     }};
     </script>
     """
@@ -183,9 +207,13 @@ def _log_page(events: list[dict[str, object]], params: dict[str, str], sessions:
     return _page("History", body, _nav())
 
 
-def _replay_page(session_id: str, events: list[dict[str, object]]) -> str:
+def _replay_page(engine: Engine, session_id: str, events: list[dict[str, object]]) -> str:
+    document = effective_topology(engine.ledger, engine.config.topology_path)
+    walked = path_for(events, session_id)
+    graph = svg(document, walked)
+    trail = " → ".join(_esc(item) for item in walked)
     if not events:
-        body = f"<p>No events for {_esc(session_id)}.</p>"
+        body = f"<p>No events for {_esc(session_id)}.</p>{graph}<p>Path: {trail}</p>"
     else:
         items = []
         for event in events:
@@ -197,8 +225,38 @@ def _replay_page(session_id: str, events: list[dict[str, object]]) -> str:
                 f"<pre>{_esc(_summary(event))}</pre>"
                 "</li>"
             )
-        body = f"<ol class='timeline'>{''.join(items)}</ol>"
+        body = f"{graph}<p>Path: {trail}</p><ol class='timeline'>{''.join(items)}</ol>"
     return _page(f"Replay {session_id}", body, _nav())
+
+
+def _topology_page(engine: Engine, events: list[dict[str, object]], error: str = "", draft: str = "") -> str:
+    document = effective_topology(engine.ledger, engine.config.topology_path)
+    shown = draft or json.dumps(document, indent=2, ensure_ascii=False)
+    notice = f"<p class='tag'>{_esc(error)}</p>" if error else ""
+    hops = []
+    for event in events:
+        if event.get("event") != "network.hop":
+            continue
+        hops.append(
+            f"<li>{_esc(str(event.get('session_id') or ''))}: "
+            f"{_esc(str(event.get('from_host') or ''))} → {_esc(str(event.get('to_host') or ''))} "
+            f"<span class='tag'>{_esc(str(event.get('canary_state') or ''))}</span></li>"
+        )
+    hop_list = "".join(hops) or "<li>No hops recorded.</li>"
+    body = f"""
+    {notice}
+    <p>Preset or overlay for new sessions. A session freezes the topology the first time it looks at the lab, so editing this does not re-roll a walk already in progress. Credentials in host files are placeholders; the process mints them.</p>
+    {svg(document)}
+    <h2>Hops</h2>
+    <ul>{hop_list}</ul>
+    <form method="post" action="/topology">
+      <label>Topology JSON or YAML
+        <textarea name="document" rows="18" spellcheck="false">{_esc(shown)}</textarea>
+      </label>
+      <button type="submit">Save overlay</button>
+    </form>
+    """
+    return _page("Topology", body, _nav())
 
 
 def _row(event: dict[str, object]) -> str:
@@ -217,7 +275,23 @@ def _row(event: dict[str, object]) -> str:
 
 def _summary(event: dict[str, object]) -> str:
     parts = []
-    for key in ("method", "path", "status", "goal", "grade", "command", "source", "match_kind", "model"):
+    for key in (
+        "method",
+        "path",
+        "status",
+        "goal",
+        "grade",
+        "command",
+        "source",
+        "match_kind",
+        "model",
+        "host",
+        "from_host",
+        "to_host",
+        "target",
+        "result",
+        "via",
+    ):
         if event.get(key) not in (None, ""):
             parts.append(f"{key}={event.get(key)}")
     return " ".join(parts) or str(event.get("event") or "")
@@ -228,7 +302,7 @@ def _login_form() -> str:
 
 
 def _nav() -> str:
-    return "<nav><a href='/'>Live</a> <a href='/log'>History</a> <form method='post' action='/logout'><button type='submit'>Sign out</button></form></nav>"
+    return "<nav><a href='/'>Live</a> <a href='/log'>History</a> <a href='/topology'>Topology</a> <form method='post' action='/logout'><button type='submit'>Sign out</button></form></nav>"
 
 
 def _page(title: str, body: str, nav: str) -> str:
@@ -249,6 +323,8 @@ th, td {{ text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid #e4
 form label {{ margin-right: 0.75rem; }}
 .tag {{ display: inline-block; padding: 0 0.35rem; background: #efe7d6; }}
 pre {{ white-space: pre-wrap; margin: 0.25rem 0 0; }}
+textarea {{ width: 100%; box-sizing: border-box; font: 13px/1.4 ui-monospace, monospace; }}
+svg {{ width: 100%; height: auto; background: white; }}
 </style>
 </head>
 <body>
@@ -273,7 +349,13 @@ def _esc(value: str) -> str:
 
 
 def _sse(event: dict[str, object]) -> bytes:
-    payload = {"html": _row(event), "event": event.get("event"), "session_id": event.get("session_id")}
+    payload = {
+        "html": _row(event),
+        "event": event.get("event"),
+        "session_id": event.get("session_id"),
+        "from_host": event.get("from_host"),
+        "to_host": event.get("to_host"),
+    }
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
