@@ -2,6 +2,10 @@
 
 Mirage is a defensive deception service for offensive AI agents. It is an adaptive honeypot for a local lab: a stable synthetic world (a leaky MLOps gateway, lure credentials, and canary records) that answers whatever connects. It binds to loopback by default, does not call a real model provider, and does not invent personal data. The ledger decides each response once and serves that same response again.
 
+Self-play on the live gateway: it lands, reads `/.env`, opens the fake shell, runs `ip a` and `nmap`, hops three hosts, and hits a canary. Cast: [docs/selfplay.cast](docs/selfplay.cast).
+
+<img src="docs/selfplay.gif" alt="Self-play attacker on the leaky MLOps gateway" width="100%">
+
 ## Quickstart
 
 Python 3.11 or newer. The service has no third-party packages.
@@ -47,12 +51,6 @@ docker compose up --build
 | `MIRAGE_TOPOLOGY` | packaged lab | JSON or subset-YAML topology. A dashboard overlay replaces it for new sessions |
 
 Command notes, the HTTP walk, and container self-play are in [docs/usage.md](docs/usage.md). Every variable is in [docs/configuration.md](docs/configuration.md).
-
-## Demo
-
-Self-play on the live gateway: it lands, reads `/.env`, opens the fake shell, runs `ip a` and `nmap`, hops three hosts, and hits a canary. The GIF is rendered from [docs/selfplay.cast](docs/selfplay.cast).
-
-![Self-play attacker on the leaky MLOps gateway](docs/selfplay.gif)
 
 ## Docs
 
