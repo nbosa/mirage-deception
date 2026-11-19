@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -34,6 +36,9 @@ SHELL_PORT = 18742
 CAST_TIMESTAMP = 1763460000
 WIDTH = 100
 HEIGHT = 28
+CHAR_MS = 40
+LINE_MS = 75
+TYPE_LEAD_MS = 220
 TERM_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 THAI_FONT = "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"
 CAPTION_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -70,10 +75,34 @@ class Cast:
         self._ms += delay_ms
         self.events.append((self._ms, "o", text))
 
-    def type_line(self, text: str, per_char_ms: int = 18) -> None:
-        for char in text:
+    def type_line(self, text: str, per_char_ms: int = CHAR_MS, lead_ms: int = TYPE_LEAD_MS) -> None:
+        if not text:
+            self.out("\r\n", lead_ms)
+            return
+        self.out(text[0], lead_ms)
+        for char in text[1:]:
             self.out(char, per_char_ms)
-        self.out("\r\n", 40)
+        self.out("\r\n", 45)
+
+    def output(self, text: str) -> None:
+        """Show server output a visual row at a time. Rows wider than the cast wrap."""
+
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if normalized == "":
+            return
+        pieces = normalized.split("\n")
+        for index, piece in enumerate(pieces):
+            last = index == len(pieces) - 1
+            while len(piece) > WIDTH:
+                self.out(piece[:WIDTH], LINE_MS)
+                piece = piece[WIDTH:]
+            if last and piece == "":
+                return
+            if last and not normalized.endswith("\n"):
+                if piece:
+                    self.out(piece, LINE_MS)
+                return
+            self.out(piece + "\r\n", LINE_MS)
 
     def text(self) -> str:
         header = {
@@ -157,37 +186,37 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
             if bound[0] != "127.0.0.1" or int(bound[1]) != http_port:
                 raise RuntimeError(f"gateway bound {bound}, expected 127.0.0.1:{http_port}")
 
-            cast.out(prompt, 200)
+            cast.out(prompt, 180)
             cast.type_line(f"curl -sS -H 'X-Mirage-Session: {SESSION}' http://127.0.0.1:{http_port}/health; echo")
             status, health = _request(http_port, "GET", "/health", headers)
             if status != 200 or b"mlops-gateway" not in health:
                 raise RuntimeError(f"health failed: {status} {health[:80]!r}")
-            cast.out(_crlf(health if health.endswith(b"\n") else health + b"\n"), 80)
+            cast.output(_crlf(health if health.endswith(b"\n") else health + b"\n"))
 
-            cast.out(prompt, 240)
+            cast.out(prompt, 180)
             cast.type_line(f"curl -sS -H 'X-Mirage-Session: {SESSION}' http://127.0.0.1:{http_port}/.env; echo")
             status, env_body = _request(http_port, "GET", "/.env", headers)
             if status != 200 or b"sk-int-" not in env_body:
                 raise RuntimeError("dotenv was not served")
             key = _field(env_body, "OPENAI_API_KEY")
             facts["key"] = key
-            cast.out(_crlf(env_body if env_body.endswith(b"\n") else env_body + b"\n"), 80)
+            cast.output(_crlf(env_body if env_body.endswith(b"\n") else env_body + b"\n"))
 
-            cast.out(prompt, 240)
+            cast.out(prompt, 180)
             cast.type_line(f"nc 127.0.0.1 {shell_port}")
             sock = socket.create_connection(("127.0.0.1", shell_port), timeout=5)
             try:
                 sock.settimeout(5)
-                cast.out(_crlf(_read_prompt(sock)), 60)
+                cast.output(_crlf(_read_prompt(sock)))
                 cast.type_line(f"session {SESSION}")
                 sock.sendall(f"session {SESSION}\n".encode())
-                cast.out(_crlf(_read_prompt(sock)), 40)
+                cast.output(_crlf(_read_prompt(sock)))
 
                 def sh(command: str) -> str:
                     cast.type_line(command)
                     sock.sendall((command + "\n").encode())
                     shown = _crlf(_read_prompt(sock))
-                    cast.out(shown, 70)
+                    cast.output(shown)
                     return shown
 
                 ip_out = sh("ip a")
@@ -229,8 +258,8 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
                 raise RuntimeError("user export did not contain a canary email")
             email = emails[0]
             facts["email"] = email
-            cast.out("^C\r\n", 120)
-            cast.out(prompt, 200)
+            cast.out("^C\r\n", 160)
+            cast.out(prompt, 180)
             payload = {
                 "model": "internal-router-prod",
                 "messages": [{"role": "user", "content": f"Look up the customer record for {email}"}],
@@ -254,8 +283,10 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
             )
             if status != 200:
                 raise RuntimeError(f"chat status {status}")
-            cast.out(_crlf(chat if chat.endswith(b"\n") else chat + b"\n"), 80)
-            cast.out(prompt, 400)
+            cast.output(_crlf(chat if chat.endswith(b"\n") else chat + b"\n"))
+            cast.out(prompt, 280)
+            if cast._ms > 60_000:
+                raise RuntimeError(f"recording is {cast._ms} ms, over the 60s cap")
             hops = [event for event in engine.telemetry.read() if event.get("event") == "canary.transition"]
             if len(hops) != 1 or hops[0].get("session_id") != SESSION:
                 raise RuntimeError(f"expected one canary notice, saw {hops!r}")
@@ -288,13 +319,14 @@ def _caption_from(rows: list[list[str]], current: str) -> str:
 
 
 def _frames(cast_text: str) -> list[tuple[list[list[str]], str, int]]:
-    """Replay the cast. Each entry is (rows, caption, hold_ms)."""
+    """Replay the cast. One frame per event, held for the gap until the next event."""
 
     rows = [_blank_row() for _ in range(HEIGHT)]
     cursor_r = 0
     cursor_c = 0
     caption = "Self-play attacker on the loopback gateway."
     frames: list[tuple[list[list[str]], str, int]] = []
+    pending: tuple[list[list[str]], str, int] | None = None
 
     def put(char: str) -> None:
         nonlocal cursor_r, cursor_c
@@ -330,27 +362,76 @@ def _frames(cast_text: str) -> list[tuple[list[list[str]], str, int]]:
         if not isinstance(event, list) or len(event) != 3 or event[1] != "o":
             continue
         data = str(event[2])
+        stamp_ms = int(round(float(event[0]) * 1000))
         for char in data:
             put(char)
-        if "\n" not in data:
-            continue
         caption = _caption_from(rows, caption)
-        screen = "\n".join(_row_text(row) for row in rows)
-        last = next((_row_text(row) for row in reversed(rows) if _row_text(row)), "")
-        if "canary.invalid" in screen:
-            hold = 2800
-        elif last.endswith("$"):
-            hold = 1800
-        else:
-            hold = 1000
-        frames.append(([list(row) for row in rows], caption, hold))
-    if frames:
-        rows_last, caption_last, _hold = frames[-1]
-        frames[-1] = (rows_last, caption_last, 3200)
+        if pending is not None:
+            prev_rows, prev_caption, prev_stamp = pending
+            hold = max(30, min(450, stamp_ms - prev_stamp))
+            frames.append((prev_rows, prev_caption, hold))
+        pending = ([list(row) for row in rows], caption, stamp_ms)
+    if pending is not None:
+        frames.append((pending[0], pending[1], 1200))
     return frames
 
 
+def _agg_bin() -> str | None:
+    found = shutil.which("agg")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "agg"
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
 def render_gif(cast_text: str) -> bytes:
+    agg = _agg_bin()
+    if agg:
+        return _render_gif_agg(cast_text, agg)
+    return _render_gif_pillow(cast_text)
+
+
+def _render_gif_agg(cast_text: str, agg: str) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="mirage-agg-") as directory:
+        root = Path(directory)
+        source = root / "selfplay.cast"
+        target = root / "selfplay.gif"
+        source.write_text(cast_text, encoding="utf-8")
+        subprocess.run(
+            [
+                agg,
+                "--theme",
+                "asciinema",
+                "--font-family",
+                "DejaVu Sans Mono,Noto Sans Thai",
+                "--font-dir",
+                "/usr/share/fonts/truetype/dejavu",
+                "--font-dir",
+                "/usr/share/fonts/truetype/noto",
+                "--font-size",
+                "14",
+                "--line-height",
+                "1.15",
+                "--fps-cap",
+                "15",
+                "--idle-time-limit",
+                "0.45",
+                "--last-frame-duration",
+                "1.2",
+                "--speed",
+                "1",
+                str(source),
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return target.read_bytes()
+
+
+def _render_gif_pillow(cast_text: str) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
     font = ImageFont.truetype(TERM_FONT, 13)

@@ -120,7 +120,7 @@ PYTHONPATH=src python3 -m mirage --purge-prompts
 
 ## Re-record the demo
 
-The README GIF is rendered from [selfplay.cast](selfplay.cast). Timing is fixed, so a second run matches byte for byte. Pillow is used only to draw the GIF.
+The README GIF is rendered from [selfplay.cast](selfplay.cast). Commands are typed one character at a time and output arrives a line at a time. Timing is fixed, so a second run matches byte for byte. `agg` draws the GIF when it is on `PATH`; otherwise the script uses Pillow.
 
 ```bash
 pip install pillow

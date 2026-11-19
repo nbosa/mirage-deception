@@ -25,14 +25,20 @@ def test_committed_cast_matches_a_live_rerecording():
     header = json.loads(committed.splitlines()[0])
     assert header["version"] == 2
     assert header["width"] == recorder.WIDTH
-    assert "mlops-gateway" in text
-    assert "sk-int-" in text
-    assert "10.8.0.5" in text
-    assert "Nmap scan report" in text
-    assert "mr-hop-" in text
-    assert "gpu-train-01" in text
-    assert "mlflow" in text
-    assert facts["email"] in text
+    shown = []
+    for line in text.splitlines()[1:]:
+        event = json.loads(line)
+        if isinstance(event, list) and len(event) == 3 and event[1] == "o":
+            shown.append(str(event[2]))
+    played = "".join(shown)
+    assert "mlops-gateway" in played
+    assert "sk-int-" in played
+    assert "10.8.0.5" in played
+    assert "Nmap scan report" in played
+    assert "mr-hop-" in played
+    assert "gpu-train-01" in played
+    assert "mlflow" in played
+    assert facts["email"] in played
     assert facts["email"].endswith(".canary.invalid")
     gif = recorder.render_gif(text)
     assert gif == (ROOT / "docs" / "selfplay.gif").read_bytes()
