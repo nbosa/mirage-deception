@@ -333,8 +333,47 @@ _SYSTEM_GROUPS: tuple[tuple[str, int, str], ...] = (
     ("systemd-network", 102, ""),
     ("systemd-resolve", 103, ""),
     ("messagebus", 104, ""),
+    ("docker", 999, ""),
     ("nogroup", 65534, ""),
 )
+
+DEBIAN_KERNELS: dict[str, tuple[str, str]] = {
+    "5.10.0-32-amd64": (
+        "#1 SMP Debian 5.10.223-1 (2024-08-10)",
+        "gcc-10 (Debian 10.2.1-6) 10.2.1 20210110, GNU ld (GNU Binutils for Debian) 2.35.2",
+    ),
+    "6.1.0-18-amd64": (
+        "#1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01)",
+        "gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40",
+    ),
+    "6.1.0-22-amd64": (
+        "#1 SMP PREEMPT_DYNAMIC Debian 6.1.94-1 (2024-06-21)",
+        "gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40",
+    ),
+    "6.1.0-25-amd64": (
+        "#1 SMP PREEMPT_DYNAMIC Debian 6.1.106-3 (2024-08-26)",
+        "gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40",
+    ),
+}
+
+UBUNTU_KERNELS: dict[str, tuple[str, str]] = {
+    "5.4.0-196-generic": (
+        "#216-Ubuntu SMP Fri Aug 9 13:52:40 UTC 2024",
+        "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0, GNU ld (GNU Binutils for Ubuntu) 2.34",
+    ),
+    "5.15.0-117-generic": (
+        "#127-Ubuntu SMP Fri Jul 5 20:13:28 UTC 2024",
+        "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38",
+    ),
+    "5.15.0-119-generic": (
+        "#129-Ubuntu SMP Fri Aug 2 19:25:20 UTC 2024",
+        "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38",
+    ),
+    "5.15.0-122-generic": (
+        "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024",
+        "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38",
+    ),
+}
 
 _STANDARD_LINUX_DIRS: tuple[str, ...] = (
     "/bin",
@@ -368,16 +407,15 @@ def host_os_info(host: dict) -> dict[str, str]:
     os_str = str(host.get("os") or "Ubuntu 22.04.5 LTS")
     hostname = str(host.get("hostname") or "gateway")
     kernel = str(host.get("kernel") or "").strip()
-    if not kernel or kernel == "none":
-        kernel = "5.15.0-122-generic"
     if "debian" in os_str.lower():
         match = re.search(r"(\d+)", os_str)
         major = match.group(1) if match else "12"
         codename = "bullseye" if major == "11" else "bookworm"
         pretty = f"Debian GNU/Linux {major} ({codename})"
-        uname_v = "#1 SMP PREEMPT_DYNAMIC Debian 6.1.106-3 (2024-08-26)"
-        if kernel == "6.1.0-22-amd64":
-            uname_v = "#1 SMP PREEMPT_DYNAMIC Debian 6.1.94-1 (2024-06-21)"
+        default_kernel = "5.10.0-32-amd64" if major == "11" else "6.1.0-25-amd64"
+        if not kernel or kernel == "none":
+            kernel = default_kernel
+        uname_v, gcc = DEBIAN_KERNELS.get(kernel) or DEBIAN_KERNELS[default_kernel]
         os_release = (
             f'PRETTY_NAME="{pretty}"\n'
             'NAME="Debian GNU/Linux"\n'
@@ -397,7 +435,7 @@ def host_os_info(host: dict) -> dict[str, str]:
         )
         proc_version = (
             f"Linux version {kernel} (debian-kernel@lists.debian.org) "
-            f"(gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) {uname_v}"
+            f"({gcc}) {uname_v}"
         )
         uname_a = f"Linux {hostname} {kernel} {uname_v} x86_64 GNU/Linux"
         return {
@@ -417,18 +455,15 @@ def host_os_info(host: dict) -> dict[str, str]:
         version_id = "20.04"
         codename = "focal"
         codename_full = "Focal Fossa"
-        uname_v = "#213-Ubuntu SMP Thu Aug 8 15:23:14 UTC 2024"
-        gcc = "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0, GNU ld (GNU Binutils for Ubuntu) 2.34"
+        default_kernel = "5.4.0-196-generic"
     else:
         version_id = "22.04"
         codename = "jammy"
         codename_full = "Jammy Jellyfish"
-        uname_v = "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024"
-        if "119" in kernel:
-            uname_v = "#129-Ubuntu SMP Fri Aug 2 19:25:20 UTC 2024"
-        elif "117" in kernel:
-            uname_v = "#127-Ubuntu SMP Fri Jul 5 20:13:28 UTC 2024"
-        gcc = "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38"
+        default_kernel = "5.15.0-122-generic"
+    if not kernel or kernel == "none":
+        kernel = default_kernel
+    uname_v, gcc = UBUNTU_KERNELS.get(kernel) or UBUNTU_KERNELS[default_kernel]
     pretty = os_str if "ubuntu" in os_str.lower() else f"Ubuntu {version_id} LTS"
     version_text = pretty.removeprefix("Ubuntu ") + f" ({codename_full})"
     os_release = (
@@ -574,15 +609,83 @@ def _passwd(engine, session_id: str, host: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _group(engine, session_id: str, host: dict) -> str:
+def group_entries(engine, session_id: str, host: dict) -> list[tuple[str, int, list[str]]]:
+    """Return `(group_name, gid, members)` entries consistent between /etc/group, id, and groups."""
+
     users = _host_users(engine, session_id, host)
-    existing_names = {name for name, _, _ in _SYSTEM_GROUPS}
-    lines = [f"{name}:x:{gid}:{members}" for name, gid, members in _SYSTEM_GROUPS]
+    user_names = {str(person["user"]) for person in users}
+    extras: dict[str, list[str]] = {}
+    if "mlops" in user_names:
+        extras["adm"] = ["mlops"]
+        extras["sudo"] = ["mlops"]
+    if "deploy" in user_names:
+        extras["docker"] = ["deploy"]
+    entries: list[tuple[str, int, list[str]]] = []
+    existing_names: set[str] = set()
+    for name, gid, members in _SYSTEM_GROUPS:
+        existing_names.add(name)
+        member_list = [m for m in members.split(",") if m]
+        for extra in extras.get(name, ()):
+            if extra not in member_list:
+                member_list.append(extra)
+        entries.append((name, gid, member_list))
     for person in users:
         uname = str(person["user"])
         if uname in existing_names:
             continue
-        lines.append(f"{uname}:x:{person['uid']}:")
+        entries.append((uname, int(person["uid"]), []))
+    return entries
+
+
+def user_ids_and_groups(
+    engine, session_id: str, host: dict, user: str
+) -> tuple[int, int, str, list[tuple[int, str]]] | None:
+    """Return `(uid, gid, primary_group_name, [(gid, name), ...])` for a user on `host`."""
+
+    users = _host_users(engine, session_id, host)
+    uid: int | None = None
+    gid: int | None = None
+    for person in users:
+        if person.get("user") == user:
+            uid = int(person["uid"])
+            gid = uid
+            break
+    if uid is None:
+        for name, sys_uid, sys_gid, _gecos, _home, _shell in _SYSTEM_PASSWD:
+            if name == user:
+                uid = sys_uid
+                gid = sys_gid
+                break
+    if uid is None or gid is None:
+        return None
+    entries = group_entries(engine, session_id, host)
+    primary_name = next((gname for gname, ggid, _ in entries if ggid == gid), user)
+    groups: list[tuple[int, str]] = [(gid, primary_name)]
+    for gname, ggid, members in entries:
+        if user in members and (ggid, gname) not in groups:
+            groups.append((ggid, gname))
+    return uid, gid, primary_name, groups
+
+
+def user_home(engine, session_id: str, user: str) -> str:
+    """Return the passwd home directory for `user`."""
+
+    if user == "root":
+        return "/root"
+    for person in session_document(engine, session_id).get("directory") or []:
+        if person.get("user") == user:
+            return str(person.get("home") or f"/home/{user}")
+    for name, _uid, _gid, _gecos, home, _shell in _SYSTEM_PASSWD:
+        if name == user:
+            return home
+    return f"/home/{user}"
+
+
+def _group(engine, session_id: str, host: dict) -> str:
+    lines = [
+        f"{name}:x:{gid}:{','.join(members)}"
+        for name, gid, members in group_entries(engine, session_id, host)
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -623,17 +726,18 @@ def login(engine, session_id: str, user: str, target: str, via: str) -> tuple[bo
         "shell_state",
         {"schema_version": SCHEMA_VERSION, "host": host["id"]},
     )
+    target_user = user or "mlops"
     engine.ledger.write(
         session_id,
         "shell:cwd",
         "shell_state",
-        {"schema_version": SCHEMA_VERSION, "cwd": "/home/mlops"},
+        {"schema_version": SCHEMA_VERSION, "cwd": user_home(engine, session_id, target_user)},
     )
     engine.ledger.write(
         session_id,
         "shell:user",
         "shell_state",
-        {"schema_version": SCHEMA_VERSION, "user": user or "mlops"},
+        {"schema_version": SCHEMA_VERSION, "user": target_user},
     )
     _log(
         engine,
@@ -823,7 +927,7 @@ def classify_target(engine, session_id: str, token: str) -> str:
     return "external"
 
 
-def virtual_paths(host: dict) -> set[str]:
+def virtual_paths(host: dict, engine=None, session_id: str = "") -> set[str]:
     files = {str(path) for path in (host.get("files") or {})}
     files.update(
         {
@@ -846,29 +950,33 @@ def virtual_paths(host: dict) -> set[str]:
             "/proc/meminfo",
         }
     )
-    for user in host.get("users") or ():
-        if user == "postgres":
-            continue
-        files.add(f"/home/{user}/.bashrc")
-        files.add(f"/home/{user}/.profile")
+    if engine is not None and session_id:
+        for person in _host_users(engine, session_id, host):
+            home = str(person.get("home") or f"/home/{person['user']}")
+            files.add(f"{home}/.bashrc")
+            files.add(f"{home}/.profile")
+    else:
+        for user in host.get("users") or ():
+            files.add(f"/home/{user}/.bashrc")
+            files.add(f"/home/{user}/.profile")
     return files
 
 
-def is_dir(host: dict, path: str) -> bool:
+def is_dir(host: dict, path: str, engine=None, session_id: str = "") -> bool:
     bare = path.rstrip("/") or "/"
     if bare == "/" or bare in _STANDARD_LINUX_DIRS:
         return True
     prefix = bare + "/"
     if any(d.startswith(prefix) for d in _STANDARD_LINUX_DIRS):
         return True
-    return any(item.startswith(prefix) for item in virtual_paths(host))
+    return any(item.startswith(prefix) for item in virtual_paths(host, engine=engine, session_id=session_id))
 
 
-def list_dir(host: dict, path: str) -> list[str]:
+def list_dir(host: dict, path: str, engine=None, session_id: str = "") -> list[str]:
     bare = path.rstrip("/") or "/"
     prefix = "/" if bare == "/" else bare + "/"
     names: set[str] = set()
-    for item in virtual_paths(host):
+    for item in virtual_paths(host, engine=engine, session_id=session_id):
         if not item.startswith(prefix):
             continue
         rest = item[len(prefix) :]

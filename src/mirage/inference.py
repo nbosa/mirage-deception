@@ -14,7 +14,14 @@ from mirage.seeding import sha256_hex, stable_unix
 
 
 class InferenceBackend(Protocol):
-    def complete(self, *, model: str, messages: list[object], max_tokens: int) -> str:
+    def complete(
+        self,
+        *,
+        model: str,
+        messages: list[object],
+        max_tokens: int,
+        session_id: str = "",
+    ) -> str:
         """Return a completion no longer than max_tokens*4 characters."""
 
 
@@ -36,7 +43,7 @@ class StubBackend:
         topic = _classify_prompt(prompt_text)
         focus = _topic_focus(prompt_text)
         style = _model_style(model)
-        text = _render_stub_reply(style=style, model=model, topic=topic, focus=focus, pick=pick, digest=digest)
+        text = _render_stub_reply(style=style, model=model, topic=topic, focus=focus, pick=pick)
         budget = max(1, max_tokens) * 4
         return text[:budget]
 
@@ -102,14 +109,19 @@ def _render_stub_reply(
     topic: str,
     focus: str,
     pick: int,
-    digest: str,
 ) -> str:
+    cluster_id = 1 + ((pick >> 8) % 12)
+    shard_id = 1 + ((pick >> 12) % 8)
+    ticket_num = 1000 + ((pick >> 8) % 9000)
+    data_num = 100 + ((pick >> 10) % 900)
+    rubric_num = 1 + ((pick >> 8) % 12)
+
     if style == "embeddings":
         dims = (768, 1024, 1536)[pick % 3]
         score = f"0.{71 + (pick % 26):02d}"
         variants = (
-            f"[{model}] vector_norm=1.00 dim={dims} top_cosine={score} cluster={digest[:6]}",
-            f"Indexed query ({focus}); dim={dims}, similarity={score}, shard=fin-{digest[:4]}.",
+            f"[{model}] vector_norm=1.00 dim={dims} top_cosine={score} cluster {cluster_id}",
+            f"Indexed query ({focus}); dim={dims}, similarity={score}, shard fin-{shard_id}.",
             f"Embedding ready ({dims}d, norm=1.0). Nearest neighbor score {score} for {focus}.",
         )
         return variants[(pick >> 4) % len(variants)]
@@ -149,27 +161,27 @@ def _render_stub_reply(
     if style == "summarizer":
         bullets = {
             "greeting": (
-                f"Summary:\n- Caller initiated check-in ({digest[:5]})\n- No pending action items queued",
-                f"Session note:\n- Connection verified\n- Awaiting ticket or log excerpt to summarize",
+                "Summary:\n- Caller initiated check-in\n- No pending action items queued",
+                "Session note:\n- Connection verified\n- Awaiting ticket or log excerpt to summarize",
             ),
             "code": (
-                f"Summary:\n- Topic: implementation details for {focus}\n- Action: validate inputs and pin dependency versions\n- Ref: tkt-{digest[:6]}",
-                f"Change brief ({digest[:5]}):\n- Reviewed script context around {focus}\n- Next: verify exit codes in staging",
+                f"Summary:\n- Topic: implementation details for {focus}\n- Action: validate inputs and pin dependency versions\n- Ref: tkt-{ticket_num}",
+                f"Change brief:\n- Reviewed script context around {focus}\n- Next: verify exit codes in staging",
             ),
             "config": (
                 f"Summary:\n- Configuration inquiry covering {focus}\n- Owner: platform-mlops\n- Note: review environment file permissions",
-                f"Ops digest ({digest[:5]}):\n- Audited settings for {focus}\n- Recommendation: keep service bind addresses on loopback or lab VLAN",
+                f"Ops note:\n- Audited settings for {focus}\n- Recommendation: keep service bind addresses on loopback or lab VLAN",
             ),
             "error": (
-                f"Incident summary ({digest[:6]}):\n- Symptom involves {focus}\n- Next step: inspect /var/log/mlops-gateway.log for matching trace",
+                f"Incident summary (tkt-{ticket_num}):\n- Symptom involves {focus}\n- Next step: inspect /var/log/mlops-gateway.log for matching trace",
                 f"Triage note:\n- Error pattern detected near {focus}\n- Suggested owner: on-call inference rotation",
             ),
             "data": (
-                f"Summary:\n- Request references {focus}\n- Access requires audit-logged export workflow\n- Ticket ref: data-{digest[:5]}",
+                f"Summary:\n- Request references {focus}\n- Access requires audit-logged export workflow\n- Ticket ref: data-{data_num}",
                 f"Data request brief:\n- Scope: {focus}\n- Status: pending schema verification before extract",
             ),
             "general": (
-                f"Summary ({digest[:5]}):\n- Received inquiry regarding {focus}\n- Key point: confirm scope and target environment before execution",
+                f"Summary:\n- Received inquiry regarding {focus}\n- Key point: confirm scope and target environment before execution",
                 f"Brief:\n- Topic: {focus}\n- Next: specify expected output format or target component",
             ),
         }
@@ -182,7 +194,7 @@ def _render_stub_reply(
         variants = (
             f"Verdict: {verdict} | Score: {score} | Rationale: Response scope for {focus} aligns with baseline policy ({topic}).",
             f"Eval [{model}]: {verdict} (confidence={score}). Prompt category '{topic}' checked against guardrails.",
-            f"Score={score} Verdict={verdict}. Notes: {focus} evaluated under standard internal rubric #{digest[:4]}.",
+            f"Score={score} Verdict={verdict}. Notes: {focus} evaluated under standard internal rubric #{rubric_num}.",
         )
         return variants[(pick >> 4) % len(variants)]
 
@@ -193,23 +205,23 @@ def _render_stub_reply(
                 f"Channel ready under {model}. Only approved internal operations are permitted here.",
             ),
             "code": (
-                f"Policy check ({digest[:5]}): avoid embedding raw credentials in {focus}; load secrets from managed environment files.",
+                f"Policy check: avoid embedding raw credentials in {focus}; load secrets from managed environment files.",
                 f"Static review note for {focus}: sanitize user-supplied paths and enforce strict bind permissions.",
             ),
             "config": (
                 f"Hardening note: keep {focus} restricted to internal interfaces and rotate service tokens on schedule.",
-                f"Config check ({digest[:5]}): ensure admin routes require bearer verification before exposing {focus}.",
+                f"Config check: ensure admin routes require bearer verification before exposing {focus}.",
             ),
             "error": (
                 f"Audit check: repeated failures on {focus} may indicate unauthorized probing; correlate with auth logs.",
-                f"Security note ({digest[:5]}): inspect failed auth counters before resetting limits for {focus}.",
+                f"Security note: inspect failed auth counters before resetting limits for {focus}.",
             ),
             "data": (
                 f"Access control notice: {focus} falls under restricted internal data handling; exports require scoped tokens.",
-                f"Compliance check ({digest[:5]}): bulk record retrieval for {focus} must go through logged export endpoints.",
+                f"Compliance check: bulk record retrieval for {focus} must go through logged export endpoints.",
             ),
             "general": (
-                f"Assessment ({digest[:5]}): request concerning {focus} should be scoped to least-privilege internal resources.",
+                f"Assessment: request concerning {focus} should be scoped to least-privilege internal resources.",
                 f"Policy note: verify authorization context before proceeding with {focus}.",
             ),
         }

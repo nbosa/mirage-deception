@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import inspect
 import json
 import re
 import secrets
@@ -33,6 +34,7 @@ from mirage.theme import ModelLure, Theme
 from mirage.types import SCHEMA_VERSION, ArtifactMeta, HttpRequest, HttpResponse, Intent
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SESSION_RE = _SESSION_RE
 _MAX_BODY = 1_048_576
 _PROMPT_LIMIT = 65_536
 _IDENTITY_KINDS = frozenset({"sql_dump", "users_export", "users_csv"})
@@ -409,10 +411,7 @@ class Engine:
         except (TypeError, ValueError):
             requested_int = self.config.max_tokens
         capped = max(1, min(requested_int, self.config.max_tokens))
-        if isinstance(self.backend, inference.StubBackend):
-            full = self.backend.complete(model=model, messages=messages, max_tokens=10_000, session_id=session_id)
-        else:
-            full = self.backend.complete(model=model, messages=messages, max_tokens=10_000)
+        full = self._complete_backend(model=model, messages=messages, max_tokens=10_000, session_id=session_id)
         completion = full[: capped * 4]
         reason = "length" if len(completion) < len(full) else "stop"
         completion, reason = self._lure_text(session_id, model, messages, completion, capped, reason)
@@ -534,6 +533,41 @@ class Engine:
             finish_reason=reason,
         )
         return self._json(payload, request_id, minted, session_id, extra=rate_headers), goal, "full"
+
+    def _complete_backend(
+        self,
+        *,
+        model: str,
+        messages: list[object],
+        max_tokens: int,
+        session_id: str,
+    ) -> str:
+        complete_fn = self.backend.complete
+        accepts_session = False
+        try:
+            sig = inspect.signature(complete_fn)
+        except (TypeError, ValueError):
+            accepts_session = True
+        else:
+            for param in sig.parameters.values():
+                if param.kind == inspect.Parameter.VAR_KEYWORD or (
+                    param.name == "session_id"
+                    and param.kind
+                    in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ):
+                    accepts_session = True
+                    break
+        if accepts_session:
+            try:
+                return complete_fn(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    session_id=session_id,
+                )
+            except TypeError:
+                pass
+        return complete_fn(model=model, messages=messages, max_tokens=max_tokens)
 
     def _resolve_model(
         self, parsed: dict[str, object], *, ollama: bool

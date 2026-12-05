@@ -12,7 +12,7 @@ import posixpath
 import re
 import shlex
 from dataclasses import dataclass
-from fnmatch import fnmatch
+from fnmatch import fnmatch, translate as fnmatch_translate
 from urllib.parse import urlsplit
 
 from mirage.credentials import mint
@@ -34,6 +34,8 @@ from mirage.network import (
     scan_host,
     session_document,
     uptime_line,
+    user_home,
+    user_ids_and_groups,
     virtual_paths as net_virtual_paths,
 )
 from mirage.types import SCHEMA_VERSION, HttpRequest
@@ -166,7 +168,7 @@ _BIN_COMMANDS: tuple[str, ...] = (
 
 _DEV_FILES = frozenset({"/dev/null", "/dev/zero", "/dev/urandom"})
 _RESTRICTED_FILES = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/sudoers"})
-_WRITABLE_ROOTS = ("/tmp", "/var/tmp")
+_WRITABLE_ROOTS = ("/tmp", "/var/tmp", "/opt/mlops")
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,12 +182,34 @@ class _ExecResult:
     exit_code: int
     stdout: bytes
     stderr: bytes
+    events: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    raw: str
+    quoted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _Redirect:
     kind: str  # ">", ">>", "2>", "2>>", "&>", "&>>", "<", "2>&1"
     target: str = ""
+
+
+def _exec_events(res: _ExecResult) -> tuple[tuple[str, bytes], ...]:
+    if res.events:
+        return res.events
+    items: list[tuple[str, bytes]] = []
+    if res.stdout:
+        items.append(("out", res.stdout))
+    if res.stderr:
+        items.append(("err", res.stderr))
+    return tuple(items)
+
+
+def _escape_glob_literal(text: str) -> str:
+    return text.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
 
 
 class Shell:
@@ -221,13 +245,15 @@ class Shell:
         self._set_last_exit(res.exit_code)
         self._emit(raw, state, res.exit_code)
         self._remember(raw)
-        return ShellResult(res.exit_code, res.stdout + res.stderr)
+        combined = b"".join(chunk for _stream, chunk in _exec_events(res))
+        return ShellResult(res.exit_code, combined)
 
     def _execute_line(self, raw: str, *, depth: int) -> _ExecResult:
         chunks, syntax_err = _split_list(raw)
         if syntax_err is not None:
             return _ExecResult(2, b"", syntax_err)
         exit_code = 0
+        events: list[tuple[str, bytes]] = []
         out_parts: list[bytes] = []
         err_parts: list[bytes] = []
         for text, joiner in chunks:
@@ -237,11 +263,12 @@ class Shell:
                 continue
             res = self._pipeline(text, depth=depth)
             exit_code = res.exit_code
+            events.extend(_exec_events(res))
             if res.stdout:
                 out_parts.append(res.stdout)
             if res.stderr:
                 err_parts.append(res.stderr)
-        return _ExecResult(exit_code, b"".join(out_parts), b"".join(err_parts))
+        return _ExecResult(exit_code, b"".join(out_parts), b"".join(err_parts), tuple(events))
 
     def _pipeline(self, text: str, *, depth: int) -> _ExecResult:
         stages, syntax_err = _split_pipes(text)
@@ -251,37 +278,42 @@ class Shell:
             return _ExecResult(0, b"", b"")
         stdin_data = b""
         exit_code = 0
-        err_parts: list[bytes] = []
+        events: list[tuple[str, bytes]] = []
         for index, stage in enumerate(stages):
             res = self._run_stage(stage, stdin_data, depth=depth)
             exit_code = res.exit_code
-            if res.stderr:
-                err_parts.append(res.stderr)
+            for stream, chunk in _exec_events(res):
+                if stream == "err":
+                    events.append(("err", chunk))
+                elif index == len(stages) - 1:
+                    events.append(("out", chunk))
             if index < len(stages) - 1:
                 stdin_data = res.stdout
             else:
-                return _ExecResult(exit_code, res.stdout, b"".join(err_parts))
-        return _ExecResult(exit_code, stdin_data, b"".join(err_parts))
+                stdout = b"".join(chunk for stream, chunk in events if stream == "out")
+                stderr = b"".join(chunk for stream, chunk in events if stream == "err")
+                return _ExecResult(exit_code, stdout, stderr, tuple(events))
+        return _ExecResult(exit_code, stdin_data, b"".join(c for s, c in events if s == "err"), tuple(events))
 
     def _run_stage(self, stage: str, stdin_data: bytes, *, depth: int) -> _ExecResult:
         raw_tokens, redirects, parse_err = _lex_stage(stage)
         if parse_err is not None:
             return _ExecResult(2, b"", parse_err)
-        expanded: list[str] = []
+        expanded_items: list[tuple[str, str | None]] = []
         for token in raw_tokens:
-            value, drop_if_empty, err = self._expand_token(token, depth=depth)
+            value, drop_if_empty, glob_pat, err = self._expand_token(token, depth=depth)
             if err is not None:
                 return _ExecResult(2, b"", err)
             if drop_if_empty and value == "":
                 continue
-            expanded.append(value)
+            expanded_items.append((value, glob_pat))
 
         resolved_redirects: list[_Redirect] = []
         for redir in redirects:
             if redir.kind == "2>&1":
                 resolved_redirects.append(redir)
                 continue
-            target, _drop, err = self._expand_token(redir.target, depth=depth)
+            target, _drop, _glob, err = self._expand_token(redir.target, depth=depth)
             if err is not None:
                 return _ExecResult(2, b"", err)
             if not target:
@@ -297,7 +329,14 @@ class Shell:
                     return _ExecResult(1, b"", err)
                 stage_stdin = loaded
 
-        assignments, argv = _split_assignments(expanded)
+        assignments, raw_argv_items = _split_assignments_with_globs(expanded_items)
+        argv: list[str] = []
+        for value, glob_pat in raw_argv_items:
+            if glob_pat is not None:
+                argv.extend(self._expand_glob(value, glob_pat))
+            else:
+                argv.append(value)
+
         if not argv:
             for key, val in assignments:
                 self._set_env_var(key, val)
@@ -308,36 +347,61 @@ class Shell:
         return self._apply_redirects(res, resolved_redirects)
 
     def _apply_redirects(self, res: _ExecResult, redirects: list[_Redirect]) -> _ExecResult:
-        stdout = res.stdout
-        stderr = res.stderr
-        exit_code = res.exit_code
+        if not redirects:
+            return res
+        events = list(_exec_events(res))
+        fd1: tuple[str, str, bool] | str = "out"
+        fd2: tuple[str, str, bool] | str = "err"
+        opened_targets: list[tuple[str, bool]] = []
         for redir in redirects:
             if redir.kind == "<":
                 continue
             if redir.kind == "2>&1":
-                stdout = stdout + stderr
-                stderr = b""
+                fd2 = fd1
                 continue
             if redir.kind in {">", ">>"}:
-                err = self._write_redirect(redir.target, stdout, append=(redir.kind == ">>"))
-                if err is not None:
-                    return _ExecResult(1, b"", stderr + err)
-                stdout = b""
+                append = redir.kind == ">>"
+                fd1 = ("file", redir.target, append)
+                opened_targets.append((redir.target, append))
                 continue
             if redir.kind in {"2>", "2>>"}:
-                err = self._write_redirect(redir.target, stderr, append=(redir.kind == "2>>"))
-                if err is not None:
-                    return _ExecResult(1, stdout, err)
-                stderr = b""
+                append = redir.kind == "2>>"
+                fd2 = ("file", redir.target, append)
+                opened_targets.append((redir.target, append))
                 continue
             if redir.kind in {"&>", "&>>"}:
-                combined = stdout + stderr
-                err = self._write_redirect(redir.target, combined, append=(redir.kind == "&>>"))
-                if err is not None:
-                    return _ExecResult(1, b"", err)
-                stdout = b""
-                stderr = b""
-        return _ExecResult(exit_code, stdout, stderr)
+                append = redir.kind == "&>>"
+                fd1 = ("file", redir.target, append)
+                fd2 = fd1
+                opened_targets.append((redir.target, append))
+                continue
+
+        file_buffers: dict[tuple[str, bool], list[bytes]] = {}
+        for target, append in opened_targets:
+            key = (target, append)
+            if key not in file_buffers:
+                file_buffers[key] = []
+
+        remaining_events: list[tuple[str, bytes]] = []
+        for stream, chunk in events:
+            dest = fd1 if stream == "out" else fd2
+            if isinstance(dest, tuple):
+                _tag, target, append = dest
+                file_buffers[(target, append)].append(chunk)
+            else:
+                remaining_events.append((dest, chunk))
+
+        for (target, append), chunks in file_buffers.items():
+            err = self._write_redirect(target, b"".join(chunks), append=append)
+            if err is not None:
+                remaining_events.append(("err", err))
+                out = b"".join(c for s, c in remaining_events if s == "out")
+                err_bytes = b"".join(c for s, c in remaining_events if s == "err")
+                return _ExecResult(1, out, err_bytes, tuple(remaining_events))
+
+        out = b"".join(c for s, c in remaining_events if s == "out")
+        err_bytes = b"".join(c for s, c in remaining_events if s == "err")
+        return _ExecResult(res.exit_code, out, err_bytes, tuple(remaining_events))
 
     def _write_redirect(self, raw_target: str, data: bytes, *, append: bool) -> bytes | None:
         resolved = self.resolve(raw_target)
@@ -354,11 +418,14 @@ class Shell:
             return f"bash: {raw_target}: No such file or directory\n".encode()
         vfs = self._load_vfs()
         files = vfs["files"]
+        deleted = vfs["deleted"]
         existing = base64.b64decode(files[resolved]) if append and resolved in files else b""
-        if append and resolved not in files:
+        if append and resolved not in files and resolved not in deleted:
             prior, _err = self._read_static_or_lure(resolved)
             if prior is not None:
                 existing = prior
+        if resolved in deleted:
+            deleted.remove(resolved)
         files[resolved] = base64.b64encode(existing + data).decode("ascii")
         self._save_vfs(vfs)
         return None
@@ -398,7 +465,7 @@ class Shell:
         if name == "id":
             return self._id(args)
         if name == "groups":
-            return _ExecResult(0, (self._user() + "\n").encode(), b"")
+            return self._groups(args)
         if name == "uname":
             return self._uname(args)
         if name == "lsb_release":
@@ -499,31 +566,42 @@ class Shell:
         targets = paths or ["."]
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
+        events: list[tuple[str, bytes]] = []
         code = 0
         multi = len(targets) > 1
         for raw_arg in targets:
             target = self.resolve(raw_arg) if paths else self.cwd()
             if target is None:
-                err_chunks.append(f"ls: cannot access '{raw_arg}': No such file or directory\n".encode())
+                msg = f"ls: cannot access '{raw_arg}': No such file or directory\n".encode()
+                err_chunks.append(msg)
+                events.append(("err", msg))
                 code = 2
                 continue
             if self._is_restricted_dir(target):
-                err_chunks.append(f"ls: cannot open directory '{raw_arg}': Permission denied\n".encode())
+                msg = f"ls: cannot open directory '{raw_arg}': Permission denied\n".encode()
+                err_chunks.append(msg)
+                events.append(("err", msg))
                 code = 2
                 continue
             if self._is_dir(target):
                 entries = self._list_dir_entries(target, show_all=show_all)
                 if multi:
-                    out_chunks.append(f"{raw_arg}:\n".encode())
+                    hdr = f"{raw_arg}:\n".encode()
+                    out_chunks.append(hdr)
+                    events.append(("out", hdr))
                 if long_fmt:
                     lines = [self._format_ls_long(target, name) for name in entries]
                     if lines:
-                        out_chunks.append((f"total {len(lines) * 4}\n" + "\n".join(lines) + "\n").encode())
+                        block = (f"total {len(lines) * 4}\n" + "\n".join(lines) + "\n").encode()
                     else:
-                        out_chunks.append(b"total 0\n")
+                        block = b"total 0\n"
+                    out_chunks.append(block)
+                    events.append(("out", block))
                 else:
                     if entries:
-                        out_chunks.append(("\n".join(entries) + "\n").encode())
+                        block = ("\n".join(entries) + "\n").encode()
+                        out_chunks.append(block)
+                        events.append(("out", block))
                 continue
             if self._is_file(target) or self._is_restricted(target):
                 name = raw_arg if raw_arg != "." else posixpath.basename(target)
@@ -531,13 +609,17 @@ class Shell:
                     parent = posixpath.dirname(target)
                     leaf = posixpath.basename(target)
                     line = self._format_ls_long(parent, leaf, display_name=name)
-                    out_chunks.append((line + "\n").encode())
+                    block = (line + "\n").encode()
                 else:
-                    out_chunks.append((name + "\n").encode())
+                    block = (name + "\n").encode()
+                out_chunks.append(block)
+                events.append(("out", block))
                 continue
-            err_chunks.append(f"ls: cannot access '{raw_arg}': No such file or directory\n".encode())
+            msg = f"ls: cannot access '{raw_arg}': No such file or directory\n".encode()
+            err_chunks.append(msg)
+            events.append(("err", msg))
             code = 2
-        return _ExecResult(code, b"".join(out_chunks), b"".join(err_chunks))
+        return _ExecResult(code, b"".join(out_chunks), b"".join(err_chunks), tuple(events))
 
     def _cat(self, args: list[str], stdin: bytes = b"") -> _ExecResult:
         file_args = [arg for arg in args if not (arg.startswith("-") and arg != "-")]
@@ -545,18 +627,24 @@ class Shell:
             return _ExecResult(0, stdin, b"")
         chunks: list[bytes] = []
         err_chunks: list[bytes] = []
+        events: list[tuple[str, bytes]] = []
         exit_code = 0
         for arg in file_args:
             if arg == "-":
                 chunks.append(stdin)
+                if stdin:
+                    events.append(("out", stdin))
                 continue
             body, err = self._read_path_for_cmd("cat", arg)
             if err is not None:
                 err_chunks.append(err)
+                events.append(("err", err))
                 exit_code = 1
                 continue
             chunks.append(body)
-        return _ExecResult(exit_code, b"".join(chunks), b"".join(err_chunks))
+            if body:
+                events.append(("out", body))
+        return _ExecResult(exit_code, b"".join(chunks), b"".join(err_chunks), tuple(events))
 
     def _echo(self, args: list[str]) -> _ExecResult:
         newline = True
@@ -634,12 +722,55 @@ class Shell:
         return _ExecResult(0, text, b"")
 
     def _id(self, args: list[str]) -> _ExecResult:
-        del args
-        profile = self._profile()
-        user = self._user()
-        uid = profile["uid"] if user == profile["user"] else self._uid(user)
-        gid = uid
-        return _ExecResult(0, f"uid={uid}({user}) gid={gid}({user}) groups={gid}({user})\n".encode(), b"")
+        host = current_host(self.engine, self.session_id)
+        targets = [arg for arg in args if not arg.startswith("-")]
+        flags = {arg for arg in args if arg.startswith("-")}
+        user = targets[0] if targets else self._user()
+        info = user_ids_and_groups(self.engine, self.session_id, host, user)
+        if info is None:
+            return _ExecResult(1, b"", f"id: '{user}': no such user\n".encode())
+        uid, gid, primary, groups = info
+        if "-u" in flags:
+            return _ExecResult(0, f"{uid}\n".encode(), b"")
+        if "-g" in flags:
+            return _ExecResult(0, f"{gid}\n".encode(), b"")
+        if "-un" in flags:
+            return _ExecResult(0, f"{user}\n".encode(), b"")
+        if "-gn" in flags:
+            return _ExecResult(0, f"{primary}\n".encode(), b"")
+        if "-G" in flags:
+            return _ExecResult(0, (" ".join(str(ggid) for ggid, _ in groups) + "\n").encode(), b"")
+        if "-Gn" in flags:
+            return _ExecResult(0, (" ".join(gname for _, gname in groups) + "\n").encode(), b"")
+        group_str = ",".join(f"{ggid}({gname})" for ggid, gname in groups)
+        return _ExecResult(0, f"uid={uid}({user}) gid={gid}({primary}) groups={group_str}\n".encode(), b"")
+
+    def _groups(self, args: list[str]) -> _ExecResult:
+        host = current_host(self.engine, self.session_id)
+        targets = [arg for arg in args if not arg.startswith("-")]
+        if not targets:
+            info = user_ids_and_groups(self.engine, self.session_id, host, self._user())
+            if info is None:
+                return _ExecResult(0, (self._user() + "\n").encode(), b"")
+            _uid, _gid, _primary, groups = info
+            return _ExecResult(0, (" ".join(gname for _ggid, gname in groups) + "\n").encode(), b"")
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        events: list[tuple[str, bytes]] = []
+        exit_code = 0
+        for target in targets:
+            info = user_ids_and_groups(self.engine, self.session_id, host, target)
+            if info is None:
+                msg = f"groups: '{target}': no such user\n".encode()
+                err_chunks.append(msg)
+                events.append(("err", msg))
+                exit_code = 1
+                continue
+            _uid, _gid, _primary, groups = info
+            line = f"{target} : {' '.join(gname for _ggid, gname in groups)}\n".encode()
+            out_chunks.append(line)
+            events.append(("out", line))
+        return _ExecResult(exit_code, b"".join(out_chunks), b"".join(err_chunks), tuple(events))
 
     def _uname(self, args: list[str]) -> _ExecResult:
         host = current_host(self.engine, self.session_id)
@@ -1154,7 +1285,11 @@ class Shell:
             if parent != "/" and not self._is_dir(parent):
                 return _ExecResult(1, b"", f"touch: cannot touch '{raw}': No such file or directory\n".encode())
             vfs = self._load_vfs()
-            if resolved not in vfs["files"]:
+            if resolved in vfs["deleted"]:
+                vfs["deleted"].remove(resolved)
+                vfs["files"][resolved] = ""
+                self._save_vfs(vfs)
+            elif resolved not in vfs["files"]:
                 vfs["files"][resolved] = ""
                 self._save_vfs(vfs)
         return _ExecResult(0, b"", b"")
@@ -1209,11 +1344,17 @@ class Shell:
                 return _ExecResult(1, b"", f"rm: cannot remove '{raw}': Permission denied\n".encode())
             if resolved in vfs["files"]:
                 del vfs["files"][resolved]
+            if resolved not in vfs["deleted"]:
+                vfs["deleted"].append(resolved)
             if recursive:
                 prefix = resolved.rstrip("/") + "/"
                 for key in list(vfs["files"].keys()):
                     if key.startswith(prefix):
                         del vfs["files"][key]
+                all_files, _all_dirs = self._known_tree()
+                for key in sorted(all_files):
+                    if key.startswith(prefix) and key not in vfs["deleted"]:
+                        vfs["deleted"].append(key)
                 vfs["dirs"] = [d for d in vfs["dirs"] if d != resolved and not d.startswith(prefix)]
             self._save_vfs(vfs)
         return _ExecResult(0, b"", b"")
@@ -1276,7 +1417,9 @@ class Shell:
             return _ExecResult(1, b"", text.encode())
         if command:
             res = self._execute_line(command, depth=depth)
-            return _ExecResult(res.exit_code, text.encode() + res.stdout, res.stderr)
+            banner = text.encode()
+            events = (("out", banner),) + _exec_events(res)
+            return _ExecResult(res.exit_code, banner + res.stdout, res.stderr, events)
         return _ExecResult(0, text.encode(), b"")
 
     def _scp(self, args: list[str]) -> _ExecResult:
@@ -1389,6 +1532,8 @@ class Shell:
         vfs = self._load_vfs()
         if resolved in vfs["files"]:
             return base64.b64decode(vfs["files"][resolved]), None
+        if resolved in vfs["deleted"]:
+            return b"", _open_error(cmd, raw_arg, "No such file or directory")
         data, exists = self._read_static_or_lure(resolved)
         if exists and data is not None:
             return data, None
@@ -1415,7 +1560,7 @@ class Shell:
 
     def _known_tree(self) -> tuple[set[str], set[str]]:
         host = current_host(self.engine, self.session_id)
-        files: set[str] = set(net_virtual_paths(host))
+        files: set[str] = set(net_virtual_paths(host, self.engine, self.session_id))
         files.update(_DEV_FILES)
         for cmd in _BIN_COMMANDS:
             files.add(f"/usr/bin/{cmd}")
@@ -1424,6 +1569,7 @@ class Shell:
             files.update(_GATEWAY_STATIC_FILES.keys())
             files.update(_GATEWAY_LURE_MAP.keys())
         vfs = self._load_vfs()
+        files -= set(vfs["deleted"])
         files.update(vfs["files"].keys())
         dirs: set[str] = {"/"}
         for d in vfs["dirs"]:
@@ -1468,7 +1614,7 @@ class Shell:
         files, dirs = self._known_tree()
         if bare in files:
             return False
-        return bare in dirs or net_is_dir(current_host(self.engine, self.session_id), bare)
+        return bare in dirs or net_is_dir(current_host(self.engine, self.session_id), bare, self.engine, self.session_id)
 
     def _is_file(self, path: str) -> bool:
         bare = path.rstrip("/") or "/"
@@ -1516,7 +1662,7 @@ class Shell:
                         continue
                 names.add(rest)
         if not self._on_gateway():
-            names.update(net_list_dir(current_host(self.engine, self.session_id), bare))
+            names.update(net_list_dir(current_host(self.engine, self.session_id), bare, self.engine, self.session_id))
         visible = sorted(names if show_all else (n for n in names if not n.startswith(".")))
         if show_all:
             return [".", "..", *visible]
@@ -1558,12 +1704,7 @@ class Shell:
         return "root", "root"
 
     def _home(self) -> str:
-        user = self._user()
-        if user == "root":
-            return "/root"
-        if user == "postgres":
-            return "/var/lib/postgresql"
-        return f"/home/{user}"
+        return user_home(self.engine, self.session_id, self._user())
 
     def _env_map(self) -> dict[str, str]:
         profile = self._profile()
@@ -1607,22 +1748,28 @@ class Shell:
         vars_map[key] = val
         self._save_env_overrides(vars_map)
 
-    def _load_vfs(self) -> dict[str, dict]:
+    def _load_vfs(self) -> dict[str, list | dict]:
         host_key = f"shell:vfs:{current_id(self.engine, self.session_id)}"
         stored = self.engine.ledger.get(self.session_id, host_key)
         if stored is not None:
             files = stored.get("files") if isinstance(stored.get("files"), dict) else {}
             dirs = stored.get("dirs") if isinstance(stored.get("dirs"), list) else []
-            return {"files": dict(files), "dirs": list(dirs)}
-        return {"files": {}, "dirs": []}
+            deleted = stored.get("deleted") if isinstance(stored.get("deleted"), list) else []
+            return {"files": dict(files), "dirs": list(dirs), "deleted": list(deleted)}
+        return {"files": {}, "dirs": [], "deleted": []}
 
-    def _save_vfs(self, vfs: dict[str, dict]) -> None:
+    def _save_vfs(self, vfs: dict[str, list | dict]) -> None:
         host_key = f"shell:vfs:{current_id(self.engine, self.session_id)}"
         self.engine.ledger.write(
             self.session_id,
             host_key,
             "shell_state",
-            {"schema_version": SCHEMA_VERSION, "files": vfs["files"], "dirs": vfs["dirs"]},
+            {
+                "schema_version": SCHEMA_VERSION,
+                "files": vfs["files"],
+                "dirs": vfs["dirs"],
+                "deleted": vfs.get("deleted", []),
+            },
         )
 
     def _last_exit(self) -> int:
@@ -1639,23 +1786,27 @@ class Shell:
             {"schema_version": SCHEMA_VERSION, "code": int(code)},
         )
 
-    def _expand_token(self, token: str, *, depth: int) -> tuple[str, bool, bytes | None]:
+    def _expand_token(self, token: str | _Token, *, depth: int) -> tuple[str, bool, str | None, bytes | None]:
         """Expand quotes, $VAR, ${VAR}, $?, $$, and $(...) / `...` in a token."""
 
+        raw = token.raw if isinstance(token, _Token) else token
         out: list[str] = []
+        glob_parts: list[str] = []
         had_quotes = False
+        has_unquoted_glob = False
         quote = ""
         index = 0
-        n = len(token)
+        n = len(raw)
         env = self._env_map()
 
         while index < n:
-            ch = token[index]
+            ch = raw[index]
             if quote == "'":
                 if ch == "'":
                     quote = ""
                 else:
                     out.append(ch)
+                    glob_parts.append(_escape_glob_literal(ch))
                 index += 1
                 continue
 
@@ -1664,18 +1815,22 @@ class Shell:
                     quote = ""
                     index += 1
                     continue
-                if ch == "\\" and index + 1 < n and token[index + 1] in {'"', "$", "\\", "`"}:
-                    out.append(token[index + 1])
+                if ch == "\\" and index + 1 < n and raw[index + 1] in {'"', "$", "\\", "`"}:
+                    ch2 = raw[index + 1]
+                    out.append(ch2)
+                    glob_parts.append(_escape_glob_literal(ch2))
                     index += 2
                     continue
                 if ch == "$" or ch == "`":
-                    val, next_idx, err = self._expand_dollar_or_tick(token, index, env, depth=depth)
+                    val, next_idx, err = self._expand_dollar_or_tick(raw, index, env, depth=depth)
                     if err is not None:
-                        return "", False, err
+                        return "", False, None, err
                     out.append(val)
+                    glob_parts.append(_escape_glob_literal(val))
                     index = next_idx
                     continue
                 out.append(ch)
+                glob_parts.append(_escape_glob_literal(ch))
                 index += 1
                 continue
 
@@ -1686,26 +1841,116 @@ class Shell:
                 index += 1
                 continue
             if ch == "\\" and index + 1 < n:
-                out.append(token[index + 1])
+                ch2 = raw[index + 1]
+                out.append(ch2)
+                glob_parts.append(_escape_glob_literal(ch2))
                 index += 2
                 continue
-            if ch == "~" and index == 0 and (n == 1 or token[1] == "/"):
-                out.append(self._home())
+            if ch == "~" and index == 0 and (n == 1 or raw[1] == "/"):
+                home = self._home()
+                out.append(home)
+                glob_parts.append(_escape_glob_literal(home))
                 index += 1
                 continue
             if ch == "$" or ch == "`":
-                val, next_idx, err = self._expand_dollar_or_tick(token, index, env, depth=depth)
+                val, next_idx, err = self._expand_dollar_or_tick(raw, index, env, depth=depth)
                 if err is not None:
-                    return "", False, err
+                    return "", False, None, err
                 out.append(val)
+                glob_parts.append(val)
+                if any(c in val for c in "*?["):
+                    has_unquoted_glob = True
                 index = next_idx
                 continue
             out.append(ch)
+            glob_parts.append(ch)
+            if ch in "*?[":
+                has_unquoted_glob = True
             index += 1
 
         if quote:
-            return "", False, f"bash: unexpected EOF while looking for matching `{quote}'\nbash: syntax error: unexpected end of file\n".encode()
-        return "".join(out), (not had_quotes), None
+            return "", False, None, f"bash: unexpected EOF while looking for matching `{quote}'\nbash: syntax error: unexpected end of file\n".encode()
+        glob_pat = "".join(glob_parts) if has_unquoted_glob else None
+        return "".join(out), (not had_quotes), glob_pat, None
+
+    def _expand_glob(self, value: str, glob_pattern: str) -> list[str]:
+        if not value:
+            return [value]
+        trailing_slash = value.endswith("/") and value != "/"
+        is_abs = value.startswith("/")
+        val_segs = [s for s in value.split("/") if s]
+        pat_segs = [s for s in glob_pattern.split("/") if s]
+        if not val_segs or len(val_segs) != len(pat_segs):
+            return [value]
+        all_files, all_dirs = self._known_tree()
+        host = current_host(self.engine, self.session_id)
+        all_paths = all_files | all_dirs
+
+        def children_of(parent_dir: str) -> list[tuple[str, str, bool]]:
+            prefix = "/" if parent_dir == "/" else parent_dir + "/"
+            seen: dict[str, bool] = {}
+            for item in all_paths:
+                if not item.startswith(prefix):
+                    continue
+                rest = item[len(prefix) :]
+                if not rest:
+                    continue
+                child_name = rest.split("/", 1)[0]
+                full = ("/" + child_name) if parent_dir == "/" else (parent_dir + "/" + child_name)
+                if child_name not in seen:
+                    seen[child_name] = (
+                        (full in all_dirs)
+                        or ("/" in rest)
+                        or net_is_dir(host, full, self.engine, self.session_id)
+                    )
+            return sorted(
+                (name, ("/" + name) if parent_dir == "/" else (parent_dir + "/" + name), is_d)
+                for name, is_d in seen.items()
+            )
+
+        candidates: list[tuple[str, list[str], bool]] = [
+            ("/" if is_abs else self.cwd(), [], True)
+        ]
+        for idx, (seg_val, seg_pat) in enumerate(zip(val_segs, pat_segs)):
+            is_last = idx == len(val_segs) - 1
+            next_candidates: list[tuple[str, list[str], bool]] = []
+            if seg_val == ".":
+                for cur_dir, parts, cur_is_dir in candidates:
+                    if cur_is_dir:
+                        next_candidates.append((cur_dir, [*parts, "."], True))
+                candidates = next_candidates
+                continue
+            if seg_val == "..":
+                for cur_dir, parts, cur_is_dir in candidates:
+                    if cur_is_dir:
+                        parent = posixpath.dirname(cur_dir) or "/"
+                        next_candidates.append((parent, [*parts, ".."], True))
+                candidates = next_candidates
+                continue
+            seg_re = re.compile(fnmatch_translate(seg_pat))
+            allow_dot = seg_val.startswith(".")
+            for cur_dir, parts, cur_is_dir in candidates:
+                if not cur_is_dir or self._is_restricted_dir(cur_dir):
+                    continue
+                for child_name, child_full, child_is_dir in children_of(cur_dir):
+                    if child_name.startswith(".") and not allow_dot:
+                        continue
+                    if not seg_re.fullmatch(child_name):
+                        continue
+                    if (not is_last or trailing_slash) and not child_is_dir:
+                        continue
+                    next_candidates.append((child_full, [*parts, child_name], child_is_dir))
+            candidates = next_candidates
+            if not candidates:
+                break
+
+        if not candidates:
+            return [value]
+        results: list[str] = []
+        for _full, parts, _is_dir in candidates:
+            joined = ("/" if is_abs else "") + "/".join(parts) + ("/" if trailing_slash else "")
+            results.append(joined)
+        return sorted(results)
 
     def _expand_dollar_or_tick(
         self, token: str, index: int, env: dict[str, str], *, depth: int
@@ -1921,11 +2166,13 @@ def _is_valid_var_name(name: str) -> bool:
     return bool(name) and (name[0].isalpha() or name[0] == "_") and all(c.isalnum() or c == "_" for c in name)
 
 
-def _split_assignments(tokens: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+def _split_assignments_with_globs(
+    items: list[tuple[str, str | None]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     assignments: list[tuple[str, str]] = []
     index = 0
-    while index < len(tokens):
-        tok = tokens[index]
+    while index < len(items):
+        tok, _glob = items[index]
         if "=" in tok and not tok.startswith("="):
             name, _, val = tok.partition("=")
             if _is_valid_var_name(name):
@@ -1933,7 +2180,7 @@ def _split_assignments(tokens: list[str]) -> tuple[list[tuple[str, str]], list[s
                 index += 1
                 continue
         break
-    return assignments, tokens[index:]
+    return assignments, items[index:]
 
 
 def _extract_paren_subst(text: str, start: int) -> tuple[str, int]:
@@ -2106,12 +2353,13 @@ def _split_pipes(text: str) -> tuple[list[str], bytes | None]:
     return parts, None
 
 
-def _lex_stage(stage: str) -> tuple[list[str], list[_Redirect], bytes | None]:
+def _lex_stage(stage: str) -> tuple[list[_Token], list[_Redirect], bytes | None]:
     """Split a pipeline stage into raw tokens and redirections, preserving quotes."""
 
-    tokens: list[str] = []
+    tokens: list[_Token] = []
     redirects: list[_Redirect] = []
     buf: list[str] = []
+    word_quoted = False
     quote = ""
     subst_depth = 0
     in_tick = False
@@ -2120,16 +2368,19 @@ def _lex_stage(stage: str) -> tuple[list[str], list[_Redirect], bytes | None]:
     pending_redir: str | None = None
 
     def flush_word() -> bytes | None:
-        nonlocal pending_redir
+        nonlocal pending_redir, word_quoted
         if not buf:
+            word_quoted = False
             return None
         word = "".join(buf)
+        quoted = word_quoted
         buf.clear()
+        word_quoted = False
         if pending_redir is not None:
             redirects.append(_Redirect(pending_redir, word))
             pending_redir = None
         else:
-            tokens.append(word)
+            tokens.append(_Token(word, quoted=quoted))
         return None
 
     while index < n:
@@ -2145,11 +2396,13 @@ def _lex_stage(stage: str) -> tuple[list[str], list[_Redirect], bytes | None]:
             index += 1
             continue
         if ch == "\\" and index + 1 < n:
+            word_quoted = True
             buf.append(ch)
             buf.append(stage[index + 1])
             index += 2
             continue
         if ch in {"'", '"'}:
+            word_quoted = True
             quote = ch
             buf.append(ch)
             index += 1

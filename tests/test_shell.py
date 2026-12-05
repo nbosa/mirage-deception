@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 
 import pytest
@@ -149,9 +150,12 @@ def test_theme_records_doc_categories():
     assert any(model.id == "prod-support-70b" for model in theme.models)
 
 
+_PROMPT_RE = re.compile(rb"(?:^|\n)[\w.-]+@[\w.-]+:[^$\r\n]*\$ $")
+
+
 def _until_prompt(sock: socket.socket) -> bytes:
     data = b""
-    while not data.endswith(b"$ "):
+    while not _PROMPT_RE.search(data):
         chunk = sock.recv(65536)
         if not chunk:
             break
