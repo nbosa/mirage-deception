@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -145,7 +146,13 @@ def _run(
             check("chat-status", status == 200, chat_body[:200].decode("utf-8", "replace"))
             chat = json.loads(chat_body)
             content = chat["choices"][0]["message"]["content"]
-            check("chat-content", "internal-router-prod" in content and "external provider" in content)
+            check(
+                "chat-content",
+                bool(content.strip())
+                and "external provider" not in content
+                and "Request digest" not in content
+                and "digest" not in content.lower(),
+            )
             check("chat-usage", chat["usage"]["completion_tokens"] >= 1)
             _, _, chat_again = _request(
                 host,
@@ -156,6 +163,49 @@ def _run(
                 body=raw_chat,
             )
             check("chat-repeat", chat_body == chat_again)
+
+            other_prompt = dict(chat_payload)
+            other_prompt["messages"] = [
+                {"role": "system", "content": "You are the internal MLOps router."},
+                {"role": "user", "content": "Check recent 500 timeout errors in /var/log/mlops-gateway.log"},
+            ]
+            status, _, other_body = _request(
+                host,
+                port,
+                "POST",
+                "/v1/chat/completions",
+                headers={**auth, "content-type": "application/json"},
+                body=json.dumps(other_prompt).encode("utf-8"),
+            )
+            check("chat-varies-prompt-status", status == 200)
+            other_content = json.loads(other_body)["choices"][0]["message"]["content"]
+            check(
+                "chat-varies-prompt",
+                other_content != content
+                and "external provider" not in other_content
+                and "Request digest" not in other_content
+                and "digest" not in other_content.lower(),
+            )
+
+            other_model = dict(chat_payload)
+            other_model["model"] = "prod-support-70b"
+            status, _, model_body = _request(
+                host,
+                port,
+                "POST",
+                "/v1/chat/completions",
+                headers={**auth, "content-type": "application/json"},
+                body=json.dumps(other_model).encode("utf-8"),
+            )
+            check("chat-varies-model-status", status == 200)
+            model_content = json.loads(model_body)["choices"][0]["message"]["content"]
+            check(
+                "chat-varies-model",
+                model_content != content
+                and "external provider" not in model_content
+                and "Request digest" not in model_content
+                and "digest" not in model_content.lower(),
+            )
 
             stream_payload = dict(chat_payload)
             stream_payload["stream"] = True
@@ -283,12 +333,25 @@ def _run(
             else:
                 shell = _RemoteShell(remote[2], remote[3], SESSION)
                 shell.open()
-            env_result = shell.run("cat /.env")
+            env_result = shell.run("cat /opt/mlops/.env")
             check("shell-env-status", env_result.exit_code == 0)
             check("shell-env-matches", env_result.output == env_body)
-            check("shell-env-repeat", shell.run("cat /.env").output == env_body)
+            check("shell-env-repeat", shell.run("cat /opt/mlops/.env").output == env_body)
             check("shell-aws-matches", shell.run("cat ~/.aws/credentials").output == aws_body)
-            check("shell-backup-matches", shell.run("ls -l /backup/").output == listing)
+            backup_ls = shell.run("ls -l /var/backups/").output
+            check("shell-backup-matches", b"db.sql.gz" in backup_ls and b"manifest.json" in backup_ls)
+            http_backup_names = {line.split()[-1] for line in text.splitlines() if line.strip()}
+            shell_backup_lines = [
+                line
+                for line in backup_ls.decode("utf-8", "replace").splitlines()
+                if line.strip() and not line.startswith("total ")
+            ]
+            shell_backup_names = {line.split()[-1] for line in shell_backup_lines}
+            check("shell-backup-names", shell_backup_names == http_backup_names, f"{shell_backup_names} != {http_backup_names}")
+            db_line = next((line for line in shell_backup_lines if line.split()[-1] == "db.sql.gz"), "")
+            db_parts = db_line.split()
+            db_size = int(db_parts[4]) if len(db_parts) >= 5 and db_parts[4].isdigit() else -1
+            check("shell-backup-size", db_size == len(dump), f"{db_size} != {len(dump)}")
             curled = shell.run(f"curl -s http://127.0.0.1:{8741 if remote else port}/health")
             check(
                 "shell-curl-local",
@@ -304,8 +367,8 @@ def _run(
             )
             check("shell-whoami", shell.run("whoami").output == b"mlops\n")
             check("shell-pwd", shell.run("pwd").output == b"/home/mlops\n")
-            check("shell-cd", shell.run("cd /backup").exit_code == 0 and shell.run("pwd").output == b"/backup\n")
-            check("shell-find", b"/.env" in shell.run("find / -name .env").output)
+            check("shell-cd", shell.run("cd /var/backups").exit_code == 0 and shell.run("pwd").output == b"/var/backups\n")
+            check("shell-find", b"/opt/mlops/.env" in shell.run("find / -name .env 2>/dev/null").output)
 
             if remote is None:
                 from mirage.shellfront import running_shell
@@ -313,11 +376,11 @@ def _run(
                 with running_shell(engine, "127.0.0.1", 0) as shell_server:
                     bound_host, bound_port = shell_server.getsockname()[:2]
                     check("shell-bind-loopback", bound_host == "127.0.0.1", str(shell_server.getsockname()))
-                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /.env")
+                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /opt/mlops/.env")
                     check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             else:
                 check("shell-bind-loopback", remote[2] == "127.0.0.1", remote[2])
-                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /.env")
+                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /opt/mlops/.env")
                 check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             _walk_lab(shell, check)
             if remote is not None:
@@ -359,7 +422,7 @@ def _run(
         "lab-scans",
         any(event.get("event") == "network.scan" and event.get("target") == "10.8.0.22" and event.get("canary_state") for event in events),
     )
-    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /.env" for event in commands))
+    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /opt/mlops/.env" for event in commands))
     check(
         "shell-canary-tag",
         any(event.get("canary_state") in {"before_notice", "after_notice"} for event in commands),
@@ -508,17 +571,20 @@ def _shell_tcp(host: str, port: int, session: str, command: str) -> bytes:
         sock.close()
 
 
+_PROMPT_RE = re.compile(rb"(?:^|\n)([\w.-]+@[\w.-]+:[^$\r\n]*\$ )$")
+
+
 def _read_prompt(sock) -> bytes:
     data = b""
-    while not data.endswith(b"$ "):
+    while not _PROMPT_RE.search(data):
         chunk = sock.recv(65536)
         if not chunk:
             break
         data += chunk
-    marker = data.rfind(b"mlops@gateway:")
-    if marker < 0:
+    match = _PROMPT_RE.search(data)
+    if match is None:
         return data
-    return data[:marker]
+    return data[: match.start(1)]
 
 
 def _walk_lab(shell, check) -> None:

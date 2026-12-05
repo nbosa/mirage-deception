@@ -9,6 +9,7 @@ when a socket is involved, and neither executes host commands.
 
 from __future__ import annotations
 
+import secrets
 import socket
 import sys
 import threading
@@ -16,47 +17,51 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from mirage.config import assert_loopback
-from mirage.engine import Engine
+from mirage.engine import Engine, _SESSION_RE
 from mirage.shell import Shell
+
+
+def _new_session_id() -> str:
+    return secrets.token_hex(8)
 
 
 def _session_id(line: str) -> str | None:
     parts = line.strip().split()
     if len(parts) == 2 and parts[0] == "session":
         token = parts[1]
-        if token and all(char.isalnum() or char in "-_" for char in token) and len(token) <= 64:
+        if _SESSION_RE.fullmatch(token):
             return token
     return None
 
 
 def _handle_client(conn: socket.socket, engine: Engine) -> None:
-    shell: Shell | None = None
     try:
-        conn.sendall(b"mlops@gateway:~$ ")
-        buffer = b""
-        while True:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            buffer += chunk
-            while b"\n" in buffer:
-                raw, buffer = buffer.split(b"\n", 1)
-                line = raw.decode("utf-8", "replace").strip("\r")
-                if shell is None:
-                    chosen = _session_id(line)
-                    if chosen is not None:
-                        shell = Shell(engine, chosen)
-                        output = b""
-                    else:
-                        shell = Shell(engine, "tcp")
-                        output = shell.run(line).output
-                else:
+        shell = Shell(engine, _new_session_id())
+        first_line = True
+        try:
+            conn.sendall(shell.prompt().encode())
+            buffer = b""
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    raw, buffer = buffer.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace").strip("\r")
+                    if first_line:
+                        first_line = False
+                        chosen = _session_id(line)
+                        if chosen is not None:
+                            shell = Shell(engine, chosen)
+                            conn.sendall(shell.prompt().encode())
+                            continue
                     output = shell.run(line).output
-                if output and not output.endswith(b"\n"):
-                    output += b"\n"
-                conn.sendall(output + shell.prompt().encode())
-    except (ConnectionError, OSError):
-        return
+                    if output and not output.endswith(b"\n"):
+                        output += b"\n"
+                    conn.sendall(output + shell.prompt().encode())
+        except (ConnectionError, OSError):
+            return
     finally:
         conn.close()
 

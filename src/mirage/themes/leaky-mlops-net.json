@@ -19,7 +19,7 @@
       "hostname": "gateway",
       "ip": "10.8.0.5",
       "os": "Ubuntu 22.04.5 LTS",
-      "kernel": "6.1.0-mlops",
+      "kernel": "5.15.0-122-generic",
       "uptime_days": 41,
       "unlock_lure": "",
       "users": ["mlops", "deploy"],
