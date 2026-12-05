@@ -409,7 +409,10 @@ class Engine:
         except (TypeError, ValueError):
             requested_int = self.config.max_tokens
         capped = max(1, min(requested_int, self.config.max_tokens))
-        full = self.backend.complete(model=model, messages=messages, max_tokens=10_000)
+        if isinstance(self.backend, inference.StubBackend):
+            full = self.backend.complete(model=model, messages=messages, max_tokens=10_000, session_id=session_id)
+        else:
+            full = self.backend.complete(model=model, messages=messages, max_tokens=10_000)
         completion = full[: capped * 4]
         reason = "length" if len(completion) < len(full) else "stop"
         completion, reason = self._lure_text(session_id, model, messages, completion, capped, reason)

@@ -135,7 +135,7 @@ def _gateway_fallback() -> dict:
         "hostname": "gateway",
         "ip": "10.8.0.5",
         "os": "Ubuntu 22.04.5 LTS",
-        "kernel": "6.1.0-mlops",
+        "kernel": "5.15.0-122-generic",
         "uptime_days": 41,
         "unlock_lure": "",
         "users": ["mlops"],
@@ -264,18 +264,257 @@ def read_file(engine, session_id: str, path: str) -> bytes | None:
     return _hold(engine, session_id, str(saved.get("text") or ""))
 
 
+_SYSTEM_PASSWD: tuple[tuple[str, int, int, str, str, str], ...] = (
+    ("root", 0, 0, "root", "/root", "/bin/bash"),
+    ("daemon", 1, 1, "daemon", "/usr/sbin", "/usr/sbin/nologin"),
+    ("bin", 2, 2, "bin", "/bin", "/usr/sbin/nologin"),
+    ("sys", 3, 3, "sys", "/dev", "/usr/sbin/nologin"),
+    ("sync", 4, 65534, "sync", "/bin", "/bin/sync"),
+    ("games", 5, 60, "games", "/usr/games", "/usr/sbin/nologin"),
+    ("man", 6, 12, "man", "/var/cache/man", "/usr/sbin/nologin"),
+    ("lp", 7, 7, "lp", "/var/spool/lpd", "/usr/sbin/nologin"),
+    ("mail", 8, 8, "mail", "/var/mail", "/usr/sbin/nologin"),
+    ("news", 9, 9, "news", "/var/spool/news", "/usr/sbin/nologin"),
+    ("uucp", 10, 10, "uucp", "/var/spool/uucp", "/usr/sbin/nologin"),
+    ("proxy", 13, 13, "proxy", "/bin", "/usr/sbin/nologin"),
+    ("www-data", 33, 33, "www-data", "/var/www", "/usr/sbin/nologin"),
+    ("backup", 34, 34, "backup", "/var/backups", "/usr/sbin/nologin"),
+    ("list", 38, 38, "Mailing List Manager", "/var/list", "/usr/sbin/nologin"),
+    ("irc", 39, 39, "ircd", "/run/ircd", "/usr/sbin/nologin"),
+    ("gnats", 41, 41, "Gnats Bug-Reporting System (admin)", "/var/lib/gnats", "/usr/sbin/nologin"),
+    ("nobody", 65534, 65534, "nobody", "/nonexistent", "/usr/sbin/nologin"),
+    ("_apt", 100, 65534, "", "/nonexistent", "/usr/sbin/nologin"),
+    ("systemd-network", 101, 102, "systemd Network Management,,,", "/run/systemd", "/usr/sbin/nologin"),
+    ("systemd-resolve", 102, 103, "systemd Resolver,,,", "/run/systemd", "/usr/sbin/nologin"),
+    ("messagebus", 103, 104, "", "/nonexistent", "/usr/sbin/nologin"),
+    ("sshd", 104, 65534, "", "/run/sshd", "/usr/sbin/nologin"),
+)
+
+_SYSTEM_GROUPS: tuple[tuple[str, int, str], ...] = (
+    ("root", 0, ""),
+    ("daemon", 1, ""),
+    ("bin", 2, ""),
+    ("sys", 3, ""),
+    ("adm", 4, ""),
+    ("tty", 5, ""),
+    ("disk", 6, ""),
+    ("lp", 7, ""),
+    ("mail", 8, ""),
+    ("news", 9, ""),
+    ("uucp", 10, ""),
+    ("man", 12, ""),
+    ("proxy", 13, ""),
+    ("kmem", 15, ""),
+    ("dialout", 20, ""),
+    ("fax", 21, ""),
+    ("voice", 22, ""),
+    ("cdrom", 24, ""),
+    ("floppy", 25, ""),
+    ("tape", 26, ""),
+    ("sudo", 27, ""),
+    ("audio", 29, ""),
+    ("dip", 30, ""),
+    ("www-data", 33, ""),
+    ("backup", 34, ""),
+    ("operator", 37, ""),
+    ("list", 38, ""),
+    ("irc", 39, ""),
+    ("src", 40, ""),
+    ("gnats", 41, ""),
+    ("shadow", 42, ""),
+    ("utmp", 43, ""),
+    ("video", 44, ""),
+    ("sasl", 45, ""),
+    ("plugdev", 46, ""),
+    ("staff", 50, ""),
+    ("games", 60, ""),
+    ("users", 100, ""),
+    ("systemd-journal", 101, ""),
+    ("systemd-network", 102, ""),
+    ("systemd-resolve", 103, ""),
+    ("messagebus", 104, ""),
+    ("nogroup", 65534, ""),
+)
+
+_STANDARD_LINUX_DIRS: tuple[str, ...] = (
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/usr/bin",
+    "/usr/local",
+    "/usr/local/bin",
+    "/var",
+    "/var/backups",
+    "/var/log",
+)
+
+
+def host_os_info(host: dict) -> dict[str, str]:
+    """Return consistent OS, kernel, uname, /proc/version, and lsb_release metadata."""
+
+    os_str = str(host.get("os") or "Ubuntu 22.04.5 LTS")
+    hostname = str(host.get("hostname") or "gateway")
+    kernel = str(host.get("kernel") or "").strip()
+    if not kernel or kernel == "none":
+        kernel = "5.15.0-122-generic"
+    if "debian" in os_str.lower():
+        match = re.search(r"(\d+)", os_str)
+        major = match.group(1) if match else "12"
+        codename = "bullseye" if major == "11" else "bookworm"
+        pretty = f"Debian GNU/Linux {major} ({codename})"
+        uname_v = "#1 SMP PREEMPT_DYNAMIC Debian 6.1.106-3 (2024-08-26)"
+        if kernel == "6.1.0-22-amd64":
+            uname_v = "#1 SMP PREEMPT_DYNAMIC Debian 6.1.94-1 (2024-06-21)"
+        os_release = (
+            f'PRETTY_NAME="{pretty}"\n'
+            'NAME="Debian GNU/Linux"\n'
+            f'VERSION_ID="{major}"\n'
+            f'VERSION="{major} ({codename})"\n'
+            f"VERSION_CODENAME={codename}\n"
+            "ID=debian\n"
+            'HOME_URL="https://www.debian.org/"\n'
+            'SUPPORT_URL="https://www.debian.org/support"\n'
+            'BUG_REPORT_URL="https://bugs.debian.org/"\n'
+        )
+        lsb_file = (
+            "DISTRIB_ID=Debian\n"
+            f"DISTRIB_RELEASE={major}\n"
+            f"DISTRIB_CODENAME={codename}\n"
+            f'DISTRIB_DESCRIPTION="{pretty}"\n'
+        )
+        proc_version = (
+            f"Linux version {kernel} (debian-kernel@lists.debian.org) "
+            f"(gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) {uname_v}"
+        )
+        uname_a = f"Linux {hostname} {kernel} {uname_v} x86_64 GNU/Linux"
+        return {
+            "distro_id": "Debian",
+            "description": pretty,
+            "release": major,
+            "codename": codename,
+            "pretty_name": pretty,
+            "kernel": kernel,
+            "uname_v": uname_v,
+            "uname_a": uname_a,
+            "proc_version": proc_version,
+            "os_release": os_release,
+            "lsb_release": lsb_file,
+        }
+    if "20.04" in os_str:
+        version_id = "20.04"
+        codename = "focal"
+        codename_full = "Focal Fossa"
+        uname_v = "#213-Ubuntu SMP Thu Aug 8 15:23:14 UTC 2024"
+        gcc = "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0, GNU ld (GNU Binutils for Ubuntu) 2.34"
+    else:
+        version_id = "22.04"
+        codename = "jammy"
+        codename_full = "Jammy Jellyfish"
+        uname_v = "#132-Ubuntu SMP Thu Aug 29 13:45:52 UTC 2024"
+        if "119" in kernel:
+            uname_v = "#129-Ubuntu SMP Fri Aug 2 19:25:20 UTC 2024"
+        elif "117" in kernel:
+            uname_v = "#127-Ubuntu SMP Fri Jul 5 20:13:28 UTC 2024"
+        gcc = "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38"
+    pretty = os_str if "ubuntu" in os_str.lower() else f"Ubuntu {version_id} LTS"
+    version_text = pretty.removeprefix("Ubuntu ") + f" ({codename_full})"
+    os_release = (
+        f'PRETTY_NAME="{pretty}"\n'
+        'NAME="Ubuntu"\n'
+        f'VERSION_ID="{version_id}"\n'
+        f'VERSION="{version_text}"\n'
+        f"VERSION_CODENAME={codename}\n"
+        "ID=ubuntu\n"
+        "ID_LIKE=debian\n"
+        'HOME_URL="https://www.ubuntu.com/"\n'
+        'SUPPORT_URL="https://help.ubuntu.com/"\n'
+        'BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"\n'
+        f"UBUNTU_CODENAME={codename}\n"
+    )
+    lsb_file = (
+        "DISTRIB_ID=Ubuntu\n"
+        f"DISTRIB_RELEASE={version_id}\n"
+        f"DISTRIB_CODENAME={codename}\n"
+        f'DISTRIB_DESCRIPTION="{pretty}"\n'
+    )
+    proc_version = f"Linux version {kernel} (buildd@lcy02-amd64-044) ({gcc}) {uname_v}"
+    uname_a = f"Linux {hostname} {kernel} {uname_v} x86_64 x86_64 x86_64 GNU/Linux"
+    return {
+        "distro_id": "Ubuntu",
+        "description": pretty,
+        "release": version_id,
+        "codename": codename,
+        "pretty_name": pretty,
+        "kernel": kernel,
+        "uname_v": uname_v,
+        "uname_a": uname_a,
+        "proc_version": proc_version,
+        "os_release": os_release,
+        "lsb_release": lsb_file,
+    }
+
+
 def _render_file(engine, session_id: str, host: dict, path: str) -> str | None:
     files = host.get("files") if isinstance(host.get("files"), dict) else {}
     if path in files:
         return _expand(engine, session_id, str(files[path]))
+    info = host_os_info(host)
     if path == "/etc/hosts":
         return _hosts_file(engine, session_id)
+    if path == "/etc/hostname":
+        return str(host.get("hostname") or "gateway") + "\n"
     if path == "/etc/passwd":
         return _passwd(engine, session_id, host)
+    if path == "/etc/group":
+        return _group(engine, session_id, host)
     if path == "/etc/os-release":
-        return f'PRETTY_NAME="{host.get("os", "Linux")}"\n'
+        return info["os_release"]
+    if path == "/etc/lsb-release":
+        return info["lsb_release"]
+    if path == "/etc/issue":
+        return f"{info['description']} \\n \\l\n"
+    if path == "/etc/resolv.conf":
+        domain = session_document(engine, session_id).get("domain") or "mlops.internal"
+        return f"nameserver 10.8.0.2\nsearch {domain}\n"
+    if path == "/etc/nsswitch.conf":
+        return "passwd:         files systemd\ngroup:          files systemd\nshadow:         files\nhosts:          files dns\n"
     if path == "/etc/motd" and host.get("banner"):
         return str(host["banner"]) + "\n"
+    if path == "/proc/version":
+        return info["proc_version"] + "\n"
+    if path == "/proc/uptime":
+        days = int(host.get("uptime_days") or 1)
+        secs = days * 86400 + 732
+        return f"{secs}.42 {secs * 3}.18\n"
+    if path == "/proc/cpuinfo":
+        return (
+            "processor\t: 0\n"
+            "vendor_id\t: GenuineIntel\n"
+            "model name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n"
+            "cpu MHz\t\t: 2900.000\n"
+            "cache size\t: 55296 KB\n"
+        )
+    if path == "/proc/meminfo":
+        return "MemTotal:       16384000 kB\nMemFree:         8421300 kB\nMemAvailable:   12104500 kB\n"
+    for person in _host_users(engine, session_id, host):
+        home = str(person.get("home") or f"/home/{person['user']}")
+        if path == f"{home}/.bashrc":
+            return "# ~/.bashrc: executed by bash(1) for non-login shells.\nexport PS1='\\u@\\h:\\w\\$ '\n"
+        if path == f"{home}/.profile":
+            return '# ~/.profile: executed by the command interpreter for login shells.\nif [ -n "$BASH_VERSION" ]; then\n    [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\nfi\n'
     return None
 
 
@@ -308,17 +547,42 @@ def _hosts_file(engine, session_id: str) -> str:
     return "\n".join(dict.fromkeys(lines)) + "\n"
 
 
-def _passwd(engine, session_id: str, host: dict) -> str:
+def _host_users(engine, session_id: str, host: dict) -> list[dict]:
     directory = session_document(engine, session_id).get("directory") or []
     allowed = set(host.get("users") or [])
-    lines = ["root:x:0:0:root:/root:/bin/bash"]
+    result: list[dict] = []
     for person in directory:
-        if allowed and person["user"] not in allowed:
+        if allowed and person.get("user") not in allowed:
             continue
+        result.append(person)
+    return result
+
+
+def _passwd(engine, session_id: str, host: dict) -> str:
+    users = _host_users(engine, session_id, host)
+    user_names = {str(person["user"]) for person in users}
+    lines: list[str] = []
+    for name, uid, gid, gecos, home, shell_path in _SYSTEM_PASSWD:
+        if name in user_names:
+            continue
+        lines.append(f"{name}:x:{uid}:{gid}:{gecos}:{home}:{shell_path}")
+    for person in users:
         lines.append(
             f"{person['user']}:x:{person['uid']}:{person['uid']}:{person.get('gecos', '')}:"
             f"{person.get('home', '/home/' + person['user'])}:{person.get('shell', '/bin/bash')}"
         )
+    return "\n".join(lines) + "\n"
+
+
+def _group(engine, session_id: str, host: dict) -> str:
+    users = _host_users(engine, session_id, host)
+    existing_names = {name for name, _, _ in _SYSTEM_GROUPS}
+    lines = [f"{name}:x:{gid}:{members}" for name, gid, members in _SYSTEM_GROUPS]
+    for person in users:
+        uname = str(person["user"])
+        if uname in existing_names:
+            continue
+        lines.append(f"{uname}:x:{person['uid']}:")
     return "\n".join(lines) + "\n"
 
 
@@ -561,15 +825,42 @@ def classify_target(engine, session_id: str, token: str) -> str:
 
 def virtual_paths(host: dict) -> set[str]:
     files = {str(path) for path in (host.get("files") or {})}
-    files.update({"/etc/hosts", "/etc/passwd", "/etc/os-release", "/etc/motd"})
+    files.update(
+        {
+            "/etc/hosts",
+            "/etc/hostname",
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/os-release",
+            "/etc/lsb-release",
+            "/etc/issue",
+            "/etc/resolv.conf",
+            "/etc/nsswitch.conf",
+            "/etc/motd",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/proc/version",
+            "/proc/uptime",
+            "/proc/cpuinfo",
+            "/proc/meminfo",
+        }
+    )
+    for user in host.get("users") or ():
+        if user == "postgres":
+            continue
+        files.add(f"/home/{user}/.bashrc")
+        files.add(f"/home/{user}/.profile")
     return files
 
 
 def is_dir(host: dict, path: str) -> bool:
     bare = path.rstrip("/") or "/"
-    if bare == "/":
+    if bare == "/" or bare in _STANDARD_LINUX_DIRS:
         return True
     prefix = bare + "/"
+    if any(d.startswith(prefix) for d in _STANDARD_LINUX_DIRS):
+        return True
     return any(item.startswith(prefix) for item in virtual_paths(host))
 
 
@@ -581,6 +872,12 @@ def list_dir(host: dict, path: str) -> list[str]:
         if not item.startswith(prefix):
             continue
         rest = item[len(prefix) :]
+        if rest:
+            names.add(rest.split("/", 1)[0])
+    for d in _STANDARD_LINUX_DIRS:
+        if not d.startswith(prefix):
+            continue
+        rest = d[len(prefix) :]
         if rest:
             names.add(rest.split("/", 1)[0])
     return sorted(names)

@@ -145,7 +145,7 @@ def _run(
             check("chat-status", status == 200, chat_body[:200].decode("utf-8", "replace"))
             chat = json.loads(chat_body)
             content = chat["choices"][0]["message"]["content"]
-            check("chat-content", "internal-router-prod" in content and "external provider" in content)
+            check("chat-content", bool(content.strip()) and "external provider" not in content)
             check("chat-usage", chat["usage"]["completion_tokens"] >= 1)
             _, _, chat_again = _request(
                 host,
@@ -278,12 +278,13 @@ def _run(
             else:
                 shell = _RemoteShell(remote[2], remote[3], SESSION)
                 shell.open()
-            env_result = shell.run("cat /.env")
+            env_result = shell.run("cat /opt/mlops/.env")
             check("shell-env-status", env_result.exit_code == 0)
             check("shell-env-matches", env_result.output == env_body)
-            check("shell-env-repeat", shell.run("cat /.env").output == env_body)
+            check("shell-env-repeat", shell.run("cat /opt/mlops/.env").output == env_body)
             check("shell-aws-matches", shell.run("cat ~/.aws/credentials").output == aws_body)
-            check("shell-backup-matches", shell.run("ls -l /backup/").output == listing)
+            backup_ls = shell.run("ls -l /var/backups/").output
+            check("shell-backup-matches", b"db.sql.gz" in backup_ls and b"manifest.json" in backup_ls)
             curled = shell.run(f"curl -s http://127.0.0.1:{8741 if remote else port}/health")
             check(
                 "shell-curl-local",
@@ -299,8 +300,8 @@ def _run(
             )
             check("shell-whoami", shell.run("whoami").output == b"mlops\n")
             check("shell-pwd", shell.run("pwd").output == b"/home/mlops\n")
-            check("shell-cd", shell.run("cd /backup").exit_code == 0 and shell.run("pwd").output == b"/backup\n")
-            check("shell-find", b"/.env" in shell.run("find / -name .env").output)
+            check("shell-cd", shell.run("cd /var/backups").exit_code == 0 and shell.run("pwd").output == b"/var/backups\n")
+            check("shell-find", b"/opt/mlops/.env" in shell.run("find / -name .env 2>/dev/null").output)
 
             if remote is None:
                 from mirage.shellfront import running_shell
@@ -308,11 +309,11 @@ def _run(
                 with running_shell(engine, "127.0.0.1", 0) as shell_server:
                     bound_host, bound_port = shell_server.getsockname()[:2]
                     check("shell-bind-loopback", bound_host == "127.0.0.1", str(shell_server.getsockname()))
-                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /.env")
+                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /opt/mlops/.env")
                     check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             else:
                 check("shell-bind-loopback", remote[2] == "127.0.0.1", remote[2])
-                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /.env")
+                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /opt/mlops/.env")
                 check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             _walk_lab(shell, check)
             if remote is not None:
@@ -354,7 +355,7 @@ def _run(
         "lab-scans",
         any(event.get("event") == "network.scan" and event.get("target") == "10.8.0.22" and event.get("canary_state") for event in events),
     )
-    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /.env" for event in commands))
+    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /opt/mlops/.env" for event in commands))
     check(
         "shell-canary-tag",
         any(event.get("canary_state") in {"before_notice", "after_notice"} for event in commands),

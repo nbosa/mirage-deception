@@ -8,6 +8,7 @@ It does not listen, does not import a shell binary, and does not open sockets.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -36,6 +37,7 @@ class LedgerShell:
         self.session_id = session_id
 
     def handle_exec(self, exchange: SshExecExchange) -> str:
-        shell = Shell(self.engine, exchange.session_id or self.session_id)
+        sid = exchange.session_id or self.session_id or secrets.token_hex(8)
+        shell = Shell(self.engine, sid)
         result = shell.run(exchange.command)
         return result.output.decode("utf-8", "replace")

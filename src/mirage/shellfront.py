@@ -9,6 +9,7 @@ when a socket is involved, and neither executes host commands.
 
 from __future__ import annotations
 
+import secrets
 import socket
 import sys
 import threading
@@ -17,7 +18,26 @@ from contextlib import contextmanager
 
 from mirage.config import assert_loopback
 from mirage.engine import Engine
+from mirage.network import effective_topology
 from mirage.shell import Shell
+
+
+def _new_session_id() -> str:
+    return secrets.token_hex(8)
+
+
+def _initial_prompt(engine: Engine) -> bytes:
+    user = engine.theme.persona_user or "mlops"
+    hostname = "gateway"
+    try:
+        topo = effective_topology(engine.ledger, getattr(engine.config, "topology_path", ""))
+        for host in topo.get("hosts") or ():
+            if host.get("id") == "gateway" and host.get("hostname"):
+                hostname = str(host["hostname"])
+                break
+    except Exception:
+        pass
+    return f"{user}@{hostname}:~$ ".encode()
 
 
 def _session_id(line: str) -> str | None:
@@ -32,7 +52,7 @@ def _session_id(line: str) -> str | None:
 def _handle_client(conn: socket.socket, engine: Engine) -> None:
     shell: Shell | None = None
     try:
-        conn.sendall(b"mlops@gateway:~$ ")
+        conn.sendall(_initial_prompt(engine))
         buffer = b""
         while True:
             chunk = conn.recv(4096)
@@ -48,7 +68,7 @@ def _handle_client(conn: socket.socket, engine: Engine) -> None:
                         shell = Shell(engine, chosen)
                         output = b""
                     else:
-                        shell = Shell(engine, "tcp")
+                        shell = Shell(engine, _new_session_id())
                         output = shell.run(line).output
                 else:
                     output = shell.run(line).output

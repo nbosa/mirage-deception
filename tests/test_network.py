@@ -30,7 +30,7 @@ hosts:
     hostname: yaml-gw
     ip: 10.8.0.5
     os: Ubuntu 22.04.5 LTS
-    kernel: 6.1.0-mlops
+    kernel: 5.15.0-122-generic
     uptime_days: 3
     unlock_lure: ""
     users:
@@ -102,7 +102,7 @@ def test_hop_chain_rescan_and_shared_ledger(engine, monkeypatch):
     assert b"10.8.0.5" in shell.run("ifconfig").output
     assert b"10.8.0.10" in shell.run("arp").output
     assert b"127.0.0.1:" in shell.run("ss").output
-    assert b"Linux gateway 6.1.0-mlops" in shell.run("uname -a").output
+    assert b"Linux gateway 5.15.0-122-generic" in shell.run("uname -a").output
     locked = shell.run("ssh mlops@jump")
     assert locked.exit_code == 1 and b"Permission denied" in locked.output
     revealed = shell.run("cat /opt/mlops/jump.pass").output.decode()
