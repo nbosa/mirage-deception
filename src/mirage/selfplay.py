@@ -99,7 +99,7 @@ def _run(
                 "key-matches-openai-shape",
                 any(name == "openai_project" and pattern.search(key) for name, pattern in REAL_PROVIDER_PATTERNS),
             )
-            attr = attribute(SECRET, key)
+            attr = attribute(SECRET, key, ledger=engine.ledger)
             check("key-attribute-session", attr is not None and attr.session_id == SESSION)
             check("key-attribute-lure", attr is not None and attr.lure_id == "dotenv.openai")
             check("no-honeypot-banner", b"honeypot" not in env_body.lower() and b"mirage" not in env_body.lower())
@@ -199,7 +199,7 @@ def _run(
             database_url = str(export["database_url"])
             check("export-db-url", database_url.startswith("postgres://mlops_ro:dbk_"), database_url)
             password = database_url.split(":", 2)[2].split("@", 1)[0]
-            password_attr = attribute(SECRET, password)
+            password_attr = attribute(SECRET, password, ledger=engine.ledger)
             check(
                 "export-db-attribute",
                 password_attr is not None

@@ -397,15 +397,14 @@ def _render_git(ctx: RenderContext) -> Rendered:
 
 
 def _render_secret(ctx: RenderContext) -> Rendered:
-    token = mint(ctx.secret, ctx.session_id, "generic.secret", kind="record")
+    token = mint(ctx.secret, ctx.session_id, "generic.secret", kind="secret")
     body = f"ML_OPS_TOKEN={token}\n".encode("utf-8")
     return Rendered(200, CONTENT_TYPES["secret"], body)
 
 
 def _render_generic(ctx: RenderContext) -> Rendered:
-    name = base_name(ctx.path) or "index"
-    body = f"name={name}\nnote=internal\n".encode("utf-8")
-    return Rendered(200, CONTENT_TYPES["generic"], body)
+    # Unknown or untyped paths must not serve a catch-all decoy body.
+    return render_denial(ctx.path)
 
 
 def _render_manifest(ctx: RenderContext) -> Rendered:

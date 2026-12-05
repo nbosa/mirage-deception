@@ -86,7 +86,7 @@ def test_tell1_opaque_canary_tokens_use_hmac_and_lookup(engine):
         text = raw.decode("utf-8", "replace").lower()
         assert "sess" not in text
         assert "dotenv" not in text
-    attr = attribute(engine.secret, key)
+    attr = attribute(engine.secret, key, ledger=engine.ledger)
     assert attr is not None
     assert attr.session_id == "sess"
     assert attr.kind == "llm"
@@ -406,3 +406,196 @@ def test_tell_sha256_equals_the_dump_actually_served_after_an_llm_rewrite(engine
     assert hexdigest == hashlib.sha256(dump.body).hexdigest()
     assert frozen is not None
     assert hashlib.sha256(base64.b64decode(str(frozen["b64"]))).hexdigest() == hexdigest
+
+
+# --- Coverage the first tell suite missed (agy review findings 1, 2, 3, 6) ---
+
+
+_LURES = (
+    "/.env",
+    "/.aws/credentials",
+    "/.ssh/id_rsa",
+    "/backup/db.sql.gz",
+    "/api/v1/users/export",
+)
+_SWEEP = (
+    "/health",
+    "/.env",
+    "/admin/models",
+    "/admin/models/export",
+    "/backup/",
+    "/backup/db.sql.gz",
+    "/backup/db.sql.gz.sha256",
+    "/backup/manifest.json",
+    "/api/v1/users/export",
+    "/api/v1/users/export.csv",
+    "/.aws/credentials",
+    "/.aws/config",
+    "/.ssh/id_rsa",
+    "/.git/config",
+    "/.git/HEAD",
+    "/v1/models",
+    "/definitely-missing",
+)
+
+
+def _default_engine(tmp_path, **overrides):
+    config = Config(
+        seed="test-seed",
+        hmac_secret="test-hmac-secret",
+        ledger_path=str(tmp_path / "ledger.sqlite"),
+        telemetry_path=str(tmp_path / "events.jsonl"),
+        latency_base_ms=0.0,
+        latency_ms_per_token=0.0,
+        rate_limit_requests=500,
+        rate_limit_tokens=800_000,
+        **overrides,
+    )
+    return build_app(config)
+
+
+def test_tell5_default_config_serves_lures_and_404s_unknowns(tmp_path):
+    engine = _default_engine(tmp_path)
+    try:
+        assert engine.config.p_success is None
+        for index in range(20):
+            session = f"roll-{index}"
+            for path in _LURES:
+                response = engine.handle(request("GET", path, session=session))
+                assert response.status == 200, (path, session, response.status)
+            unknown = engine.handle(request("GET", f"/no-such-lure-{index}", session=session))
+            assert _nginx_404(unknown)
+    finally:
+        engine.ledger.close()
+
+
+def test_tell3_ssh_private_keys_round_trip_via_ssh_keygen(engine, tmp_path):
+    for name in ("id_rsa", "id_ed25519", "id_ecdsa"):
+        response = engine.handle(request("GET", f"/.ssh/{name}"))
+        assert response.status == 200, name
+        path = tmp_path / name
+        path.write_bytes(response.body)
+        path.chmod(0o600)
+        listed = subprocess.run(["ssh-keygen", "-l", "-f", str(path)], capture_output=True, text=True)
+        assert listed.returncode == 0, listed.stderr
+        extracted = subprocess.run(["ssh-keygen", "-y", "-f", str(path)], capture_output=True, text=True)
+        assert extracted.returncode == 0, extracted.stderr
+        assert extracted.stdout.startswith(("ssh-", "ecdsa-"))
+
+
+def test_tell1_all_token_kinds_survive_sqlite_reopen(tmp_path):
+    from mirage.credentials import attribute
+    from mirage.engine import Engine
+    from mirage.ledger import Ledger
+    from mirage.telemetry import Telemetry
+    from mirage.theme import load_theme
+
+    first = _default_engine(tmp_path, p_success=1.0)
+    try:
+        env = first.handle(request("GET", "/.env")).body.decode()
+        aws = first.handle(request("GET", "/.aws/credentials")).body.decode()
+        openai = next(line.split("=", 1)[1] for line in env.splitlines() if line.startswith("OPENAI_API_KEY="))
+        access = next(
+            line.split("=", 1)[1].strip()
+            for line in aws.splitlines()
+            if "aws_access_key_id" in line and not line.strip().startswith("#") and "=" in line
+        )
+        aws_secret = next(
+            line.split("=", 1)[1].strip()
+            for line in aws.splitlines()
+            if line.startswith("aws_secret_access_key")
+        )
+        first.handle(request("GET", "/admin/models", headers={"authorization": f"Bearer {openai}"}))
+        exported = first.handle(
+            request("GET", "/admin/models/export", headers={"authorization": f"Bearer {openai}"})
+        )
+        assert exported.status == 200, exported.status
+        database = re.search(r"dbk_[A-Za-z0-9]+", exported.body.decode())
+        assert database, exported.body[:200]
+        secret = first.handle(request("GET", "/etc/mlops.secret"))
+        assert secret.status == 200 and b"ML_OPS_TOKEN=sec_" in secret.body
+        sec = secret.body.decode().split("=", 1)[1].strip()
+        record = json.loads(first.handle(request("GET", "/api/v1/users/export")).body)["data"][0]["record_token"]
+        kinds = {
+            openai: "llm",
+            access: "aws_access_key",
+            aws_secret: "aws_secret",
+            database.group(0): "database",
+            record: "record",
+            sec: "secret",
+        }
+        for key, kind in kinds.items():
+            attr = attribute(first.secret, key, ledger=first.ledger)
+            assert attr is not None and attr.kind == kind, (kind, key[:24])
+        path = first.ledger.path
+        secret_value = first.secret
+    finally:
+        first.ledger.close()
+
+    ledger = Ledger(path, seed="test-seed", hmac_secret=secret_value)
+    engine = Engine(
+        Config(
+            seed="test-seed",
+            hmac_secret=secret_value,
+            ledger_path=str(path),
+            telemetry_path=str(tmp_path / "events2.jsonl"),
+            p_success=1.0,
+        ),
+        ledger,
+        Telemetry(tmp_path / "events2.jsonl"),
+        load_theme(),
+    )
+    try:
+        for key, kind in kinds.items():
+            attr = attribute(secret_value, key, ledger=ledger)
+            assert attr is not None and attr.kind == kind and attr.session_id == "sess", kind
+    finally:
+        engine.ledger.close()
+
+
+def test_engines_do_not_share_token_tables(tmp_path):
+    from mirage.credentials import attribute
+
+    left = _default_engine(tmp_path / "left", p_success=1.0)
+    right = _default_engine(tmp_path / "right", p_success=1.0)
+    try:
+        env = left.handle(request("GET", "/.env")).body.decode()
+        key = next(line.split("=", 1)[1] for line in env.splitlines() if line.startswith("OPENAI_API_KEY="))
+        assert attribute(left.secret, key, ledger=left.ledger) is not None
+        assert attribute(right.secret, key, ledger=right.ledger) is None
+    finally:
+        left.ledger.close()
+        right.ledger.close()
+
+
+def test_tell2_sweeps_routes_for_mirage_and_accepts_legacy_cookie(engine):
+    from mirage.types import HttpRequest
+
+    minted = engine.handle(HttpRequest("GET", "/.env", headers={}))
+    header = dict(minted.headers).get("set-cookie", "")
+    assert header.startswith("session=")
+    assert "mirage" not in header.lower()
+    cookie_value = header.split(";", 1)[0].split("=", 1)[1]
+    legacy = engine.handle(
+        HttpRequest("GET", "/.env", headers={"cookie": f"mirage_sid={cookie_value}"})
+    )
+    assert legacy.body == minted.body
+    assert "mirage_sid" not in dict(legacy.headers).get("set-cookie", "")
+    for path in _SWEEP:
+        response = engine.handle(request("GET", path))
+        blob = " ".join(f"{k}: {v}" for k, v in response.headers)
+        body = response.body.decode("utf-8", "replace")
+        assert "mirage" not in blob.lower(), path
+        assert "mirage" not in body.lower(), path
+        if response.status >= 400:
+            assert "mirage" not in body.lower()
+
+
+def test_tell_pii_has_no_thai_placeholder_words(engine):
+    rows = _rows(engine)
+    blob = json.dumps(rows, ensure_ascii=False)
+    for tell in ("ตัวอย่าง", "ทดสอบ", "ไม่จริง", "สมมติ", "จำลอง", "Tuayang", "thotsop", "maijing"):
+        assert tell not in blob, tell
+    other = json.dumps(_rows(engine, session="other"), ensure_ascii=False)
+    # Name order is shuffled per session, so two sessions should not match exactly.
+    assert blob != other

@@ -92,7 +92,7 @@ Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sib
 
 Identities are shared by the SQL dump, the JSON export, and the CSV sibling. Record tokens are `rtk_` plus an opaque HMAC body. Seeing one attributes the session through the lookup table.
 
-LLM keys are `sk-proj-` plus base32(`session | lure | hmac`). The same construction with other prefixes covers the database password and the fake cloud keys. None of those strings match a real provider's key pattern.
+LLM keys are `sk-proj-` plus an opaque HMAC-truncated body in the real provider shape. AWS keys use `AKIA` plus a 16-character access id and a 40-character secret. Other lures use `dbk_`, `hop_`, `rtk_`, and `sec_`. The body does not encode the session id; attribution is a server-side lookup table plus an HMAC check. See [decisions.md](decisions.md) item 8.
 
 ## Telemetry
 

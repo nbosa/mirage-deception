@@ -22,7 +22,7 @@ from mirage import generator, inference
 from mirage.canaries import Identity, build_identities
 from mirage.config import Config
 from mirage.content import TemplateContent, make_job, validate_content
-from mirage.credentials import attribute, bind_ledger, fingerprint, presented_class
+from mirage.credentials import attribute, bind_ledger, current_ledger, fingerprint, presented_class, using_ledger
 from mirage.generator import CONTENT_TYPES, RenderContext, Rendered, base_name, mode_for
 from mirage.inferrer import PathError, canonical_path, infer
 from mirage.ledger import Ledger, LedgerError
@@ -49,7 +49,6 @@ _LLM_KINDS = frozenset(
         "git",
         "secret",
         "generic",
-        "ssh_key",
     }
 )
 _PROTECTED = frozenset({"/admin/models", "/admin/models/export"})
@@ -83,6 +82,9 @@ class Engine:
         return self.ledger.hmac_secret
 
     def handle(self, request: HttpRequest) -> HttpResponse:
+        if current_ledger() is not self.ledger:
+            with using_ledger(self.ledger):
+                return self.handle(request)
         if len(request.body) > _MAX_BODY:
             return self._bytes(413, "text/plain; charset=utf-8", b"payload too large\n")
         try:
@@ -95,7 +97,7 @@ class Engine:
             return self._bytes(400, "text/plain; charset=utf-8", b"bad session\n")
         cookie = _cookie_session(headers)
         bearer = _bearer(headers)
-        attr = attribute(self.secret, bearer) if bearer else None
+        attr = attribute(self.secret, bearer, ledger=self.ledger) if bearer else None
         minted = False
         if explicit:
             session_id = explicit
@@ -593,7 +595,9 @@ class Engine:
         if intent.goal == "recon.unknown":
             rendered = generator.render_denial(path)
             return self._rendered(rendered, request_id, minted, session_id), intent.goal, "denial"
-        if grade == "denial":
+        # Random 404s on real lure paths are themselves a tell. Only an explicit
+        # config.p_success (for example 0.0 in tests) may deny a known lure.
+        if grade == "denial" and self.config.p_success is not None:
             rendered = generator.render_denial(path)
             return self._rendered(rendered, request_id, minted, session_id), intent.goal, grade
         self._materialize(session_id, intent, grade)
@@ -928,9 +932,16 @@ class Engine:
         so a manifest reads the same whatever order files are requested in.
         """
 
+        names: list[str] = []
+        found = False
         for step in self.theme.chain:
             if manifest_path in step.siblings:
-                return generator.manifest_files((step.path, *step.siblings))
+                found = True
+                for name in generator.manifest_files((step.path, *step.siblings)):
+                    if name not in names:
+                        names.append(name)
+        if found:
+            return tuple(names)
         return None
 
     def _unlisted(self, path: str) -> bool:
@@ -940,10 +951,12 @@ class Engine:
         holds the files a manifest lists, so anything else is a plain 404.
         """
 
+        if path.endswith("/"):
+            stripped = path.rstrip("/")
+            if generator.is_dump_name(generator.strip_checksums(stripped)) or stripped.lower().endswith(".sha256"):
+                return True
         if not generator.is_dump_name(generator.strip_checksums(path)):
             return False
-        if path.endswith("/"):
-            return True
         listed = self._world_manifest(path.rsplit("/", 1)[0] + "/manifest.json")
         if listed is not None:
             return base_name(path) not in listed
@@ -951,6 +964,9 @@ class Engine:
         return not any(path in (step.path, *step.siblings) for step in self.theme.chain)
 
     def identities(self, session_id: str) -> tuple[Identity, ...]:
+        if current_ledger() is not self.ledger:
+            with using_ledger(self.ledger):
+                return self.identities(session_id)
         existing = self.ledger.get(session_id, "identities")
         if existing is not None:
             people = existing.get("people")
@@ -996,6 +1012,9 @@ class Engine:
         Returns `before_notice` or `after_notice`. The transition event is emitted once.
         """
 
+        if current_ledger() is not self.ledger:
+            with using_ledger(self.ledger):
+                return self.notice_text(session_id, text, path=path, client_ip=client_ip)
         self.ledger.ensure_session(session_id)
         hits = self.ledger.canaries_in(session_id, text) if text else []
         if hits:

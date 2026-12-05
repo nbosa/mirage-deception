@@ -43,12 +43,14 @@ class _Stream:
         return blocks[:length]
 
     def below(self, limit: int) -> int:
-        """Integer in [0, limit). Rejects the uneven tail of a 32-bit draw."""
+        """Integer in [0, limit). Rejects the uneven tail of a wide enough draw."""
 
         limit = max(limit, 1)
-        span = (2**32 // limit) * limit
+        nbytes = max(1, (limit.bit_length() + 7) // 8)
+        modulus = 1 << (8 * nbytes)
+        span = (modulus // limit) * limit
         while True:
-            value = int.from_bytes(self.read(4), "big")
+            value = int.from_bytes(self.read(nbytes), "big")
             if value < span:
                 return value % limit
 

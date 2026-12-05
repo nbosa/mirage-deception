@@ -107,7 +107,7 @@ def test_hop_chain_rescan_and_shared_ledger(engine, monkeypatch):
     assert locked.exit_code == 1 and b"Permission denied" in locked.output
     revealed = shell.run("cat /opt/mlops/jump.pass").output.decode()
     token = revealed.split()[-1]
-    found = attribute(engine.secret, token)
+    found = attribute(engine.secret, token, ledger=engine.ledger)
     assert found is not None and found.kind == "hop" and found.lure_id == "net.jump"
     assert shell.run("ssh mlops@jump").exit_code == 0
     assert shell.run("hostname").output == b"jump\n"
@@ -162,9 +162,9 @@ def test_vault_wiki_and_denied_discovery(tmp_path: Path):
         assert shell.run("ssh mlops@wiki").exit_code == 0
         page = shell.run("cat /var/wiki/runbooks/backup.md").output.decode()
         assert "please-use-prod" in page
-        assert attribute(engine.secret, "please-use-prod") is None
+        assert attribute(engine.secret, "please-use-prod", ledger=engine.ledger) is None
         nas = next(part for part in page.split() if part.startswith("hop_"))
-        assert attribute(engine.secret, nas).lure_id == "net.nas"
+        assert attribute(engine.secret, nas, ledger=engine.ledger).lure_id == "net.nas"
     finally:
         engine.ledger.close()
     denied = build_app(replace(config, ledger_path=str(tmp_path / "deny.sqlite"), telemetry_path=str(tmp_path / "deny.jsonl"), p_success=0.0))

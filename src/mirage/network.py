@@ -281,13 +281,13 @@ def _render_file(engine, session_id: str, host: dict, path: str) -> str | None:
 
 def _expand(engine, session_id: str, text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        return mint(engine.secret, session_id, match.group(1), kind="hop")
+        return mint(engine.secret, session_id, match.group(1), kind="hop", ledger=engine.ledger)
 
     return _LURE.sub(replace, text)
 
 
 def _hold(engine, session_id: str, text: str) -> bytes:
-    for found in scan(engine.secret, text):
+    for found in scan(engine.secret, text, ledger=engine.ledger):
         if found.kind == "hop":
             engine.ledger.put_if_absent(
                 session_id,

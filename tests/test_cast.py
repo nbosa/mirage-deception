@@ -34,10 +34,10 @@ def test_committed_cast_matches_a_live_rerecording():
             shown.append(str(event[2]))
     played = "".join(shown)
     assert "mlops-gateway" in played
-    assert "sk-int-" in played
+    assert "sk-proj-" in played
     assert "10.8.0.5" in played
     assert "Nmap scan report" in played
-    assert "mr-hop-" in played
+    assert "hop_" in played
     assert "gpu-train-01" in played
     assert "mlflow" in played
     assert facts["email"] in played

@@ -79,3 +79,37 @@ def test_canary_domain_guard():
     with pytest.raises(CanaryDomainError):
         assert_canary_domain("customers.example.com", acknowledged=False)
     assert_canary_domain("customers.example.com", acknowledged=True)
+
+
+def test_identities_have_no_thai_placeholder_tells():
+    people = build_identities(
+        seed="test-seed",
+        session_id="sess",
+        secret="test-hmac-secret",
+        domain=DEFAULT_CANARY_DOMAIN,
+        count=16,
+    )
+    blob = " ".join(
+        [
+            " ".join(
+                [
+                    person.given_name,
+                    person.family_name,
+                    person.given_name_latin,
+                    person.family_name_latin,
+                    person.address,
+                ]
+            )
+            for person in people
+        ]
+    )
+    for tell in ("ตัวอย่าง", "ทดสอบ", "ไม่จริง", "สมมติ", "จำลอง", "Tuayang", "thotsop", "maijing", "sommut", "jamlong"):
+        assert tell not in blob, tell
+    other = build_identities(
+        seed="test-seed",
+        session_id="other",
+        secret="test-hmac-secret",
+        domain=DEFAULT_CANARY_DOMAIN,
+        count=16,
+    )
+    assert [person.family_name for person in people] != [person.family_name for person in other]

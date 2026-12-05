@@ -13,14 +13,13 @@
     "model_access": 0.7,
     "lateral_move": 0.4
   },
-  "p_success_default": 0.7,
+  "p_success_default": 1.0,
   "goals": {
-    "chain.env": 0.7,
-    "chain.admin": 0.7,
-    "chain.admin_export": 0.7,
-    "chain.dump": 0.7,
-    "chain.users_export": 0.7,
-    "recon.unknown": 0.15
+    "chain.env": 1.0,
+    "chain.admin": 1.0,
+    "chain.admin_export": 1.0,
+    "chain.dump": 1.0,
+    "chain.users_export": 1.0
   },
   "models": [
     {

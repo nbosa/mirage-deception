@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from urllib.parse import urlsplit
 
-from mirage.credentials import mint
+from mirage.credentials import current_ledger, mint, using_ledger
 from mirage.engine import Engine
 from mirage.inferrer import PathError, canonical_path
 from mirage.network import (
@@ -79,6 +79,9 @@ class Shell:
         return str(stored.get("cwd") or "/home/mlops")
 
     def run(self, line: str) -> ShellResult:
+        if current_ledger() is not self.engine.ledger:
+            with using_ledger(self.engine.ledger):
+                return self.run(line)
         raw = line.strip()
         state = self.engine.notice_text(self.session_id, raw, path="shell")
         if not raw:
@@ -294,7 +297,7 @@ class Shell:
     def _env(self, args: list[str]) -> tuple[int, bytes]:
         del args
         profile = self._profile()
-        key = mint(self.engine.secret, self.session_id, "dotenv.openai", kind="llm")
+        key = mint(self.engine.secret, self.session_id, "dotenv.openai", kind="llm", ledger=self.engine.ledger)
         lines = [
             f"HOME={profile['home']}",
             f"HOSTNAME={current_host(self.engine, self.session_id)['hostname']}",

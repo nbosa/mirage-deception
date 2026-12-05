@@ -18,16 +18,28 @@ from dataclasses import asdict, dataclass
 from mirage.credentials import PREFIXES, mint
 from mirage.seeding import sha256_bytes
 
-# Placeholder names in the sense of "John Doe", not records of people.
+# Ordinary Thai given/family names, not dictionary words for "example" or "test".
 _NAMES: tuple[tuple[str, str, str, str], ...] = (
     ("สมชาย", "ใจดี", "somchai", "jaidee"),
     ("สมหญิง", "รักเรียน", "somying", "rakrian"),
-    ("อานนท์", "ทดสอบ", "anon", "thotsop"),
-    ("วิไล", "ตัวอย่าง", "wilai", "tuayang"),
-    ("กิตติ", "คุณสมบัติ", "kitti", "khunsombat"),
-    ("พิมพ์", "ไม่จริง", "pim", "maijing"),
-    ("ชัย", "สมมติ", "chai", "sommut"),
-    ("นภา", "จำลอง", "napa", "jamlong"),
+    ("อานนท์", "ศรีสุข", "anon", "srisuk"),
+    ("วิไล", "วงศ์ทอง", "wilai", "wongthong"),
+    ("กิตติ", "บุญมี", "kitti", "boonmee"),
+    ("พิมพ์", "แก้วมณี", "pim", "kaewmanee"),
+    ("ชัย", "วัฒนา", "chai", "wattana"),
+    ("นภา", "สุขใจ", "napa", "sukjai"),
+)
+
+# (street, khwaeng) pairs a Bangkok office directory would use.
+_STREETS: tuple[tuple[str, str], ...] = (
+    ("Soi Sukhumvit 39", "Khlong Tan Nuea"),
+    ("Soi Thonglor 10", "Khlong Tan Nuea"),
+    ("Thanon Rama IV", "Khlong Toei"),
+    ("Thanon Phahonyothin", "Samsen Nai"),
+    ("Soi Ari 4", "Thanon Phaya Thai"),
+    ("Thanon Silom", "Suriyawong"),
+    ("Soi Ekamai 8", "Khlong Tan Nuea"),
+    ("Thanon Asok Montri", "Khlong Toei Nuea"),
 )
 
 # The published Visa test BIN. It must never appear in minted data.
@@ -203,11 +215,15 @@ def build_identities(
     rng = _rng(seed, session_id)
     issuers = list(_CARD_BINS)
     rng.shuffle(issuers)
+    names = list(_NAMES)
+    rng.shuffle(names)
+    streets = list(_STREETS)
+    rng.shuffle(streets)
     used_phones: set[str] = set()
     used_orders: set[int] = set()
     people: list[Identity] = []
     for index in range(count):
-        given, family, latin_given, latin_family = _NAMES[index % len(_NAMES)]
+        given, family, latin_given, latin_family = names[index % len(names)]
         number = 1001 + index
         record_id = f"{RECORD_ID_PREFIX}-{number}"
         token = mint(secret, session_id, f"record.{index + 1}", kind="record")
@@ -230,7 +246,11 @@ def build_identities(
                 national_id=failing_thai_id(rng),
                 card_pan=card_pan(rng, issuer, network),
                 token=token,
-                address=f"{100 + index}/1 Soi Tuayang Khwaeng Tuayang Bangkok",
+                address=(
+                    f"{rng.randrange(8, 200)}/{rng.randrange(1, 20)} "
+                    f"{streets[index % len(streets)][0]} "
+                    f"Khwaeng {streets[index % len(streets)][1]} Bangkok"
+                ),
                 order_id=f"{ORDER_ID_PREFIX}-{order}",
             )
         )

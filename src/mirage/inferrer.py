@@ -102,7 +102,13 @@ def _intent(
 
 
 def _same_path(left: str, right: str) -> bool:
-    return left.rstrip("/") == right.rstrip("/") and bool(left.rstrip("/"))
+    # A trailing slash is a directory request and must not match a file sibling
+    # such as `/backup/db.sql.gz.sha256`.
+    if not left.rstrip("/") or left.rstrip("/") != right.rstrip("/"):
+        return False
+    if left.endswith("/") and not right.endswith("/"):
+        return False
+    return True
 
 
 def _kind_for_sibling(path: str, primary_kind: str) -> str:

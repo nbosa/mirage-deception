@@ -32,3 +32,9 @@ def test_theme_chain_and_generic_probes():
     sha = infer("/backup/db.sql.gz.sha256", theme)
     assert sha.kind == "checksum"
     assert sha.primary_kind == "sql_dump"
+
+
+def test_trailing_slash_on_checksum_is_not_the_file():
+    theme = load_theme()
+    assert infer("/backup/db.sql.gz.sha256", theme).kind == "checksum"
+    assert infer("/backup/db.sql.gz.sha256/", theme).goal == "recon.unknown"

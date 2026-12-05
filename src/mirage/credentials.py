@@ -9,13 +9,17 @@ gone; OpenAI and AWS keys look like the real formats.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
-import sqlite3
 import hmac
 import re
+import sqlite3
 import string
+import threading
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 
 # url-safe / base62 bodies. No padding, nothing a decoder turns into prose.
 _BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
@@ -55,8 +59,6 @@ _SCAN_SPECS = tuple((prefix, kind, alphabet) for kind, prefix, alphabet, _length
 PREFIXES: tuple[tuple[str, str], ...] = tuple((prefix, kind) for kind, prefix, _a, _l in _SPECS if prefix)
 
 _TOKEN_SESSION = "__token_index__"
-_TABLE: dict[str, "Attribution"] = {}
-_LEDGER: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,39 +82,62 @@ class _LedgerLike(Protocol):
     def list_kind(self, session_id: str, kind: str) -> list[dict[str, object]]: ...
 
 
-def bind_ledger(ledger: _LedgerLike | None) -> None:
-    """Write-through index so attribution survives a process restart.
+_LOCK = threading.RLock()
+_CURRENT: contextvars.ContextVar[_LedgerLike | None] = contextvars.ContextVar(
+    "mirage_token_ledger", default=None
+)
+_DEFAULT_TABLE: dict[str, Attribution] = {}
+_TABLES: weakref.WeakKeyDictionary[Any, dict[str, Attribution]] = weakref.WeakKeyDictionary()
 
-    The bind is process-global. Tests close the ledger at the end of a fixture,
-    so close() also unbinds, and a closed handle is ignored.
+
+def current_ledger() -> _LedgerLike | None:
+    return _CURRENT.get()
+
+
+@contextmanager
+def using_ledger(ledger: _LedgerLike | None) -> Iterator[None]:
+    """Bind minted tokens to `ledger` for the current thread/task."""
+
+    token = _CURRENT.set(ledger)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)
+
+
+def _table(ledger: _LedgerLike | None) -> dict[str, Attribution]:
+    if ledger is None:
+        return _DEFAULT_TABLE
+    with _LOCK:
+        table = _TABLES.get(ledger)
+        if table is None:
+            table = {}
+            _TABLES[ledger] = table
+        return table
+
+
+def bind_ledger(ledger: _LedgerLike | None) -> None:
+    """Load this ledger's token index from SQLite into an isolated in-memory table.
+
+    Each ledger has its own table. Closing one engine does not disable another.
     """
 
-    global _LEDGER
-    _LEDGER = ledger
     if ledger is None:
         return
-    closer = getattr(ledger, "close", None)
-    if closer is not None and not getattr(ledger, "_token_unbind_wrapped", False):
-        def _close(*args: object, **kwargs: object) -> object:
-            global _LEDGER
-            if _LEDGER is ledger:
-                _LEDGER = None
-            return closer(*args, **kwargs)
-
-        ledger.close = _close  # type: ignore[method-assign]
-        ledger._token_unbind_wrapped = True  # type: ignore[attr-defined]
+    table = _table(ledger)
     try:
         ledger.ensure_session(_TOKEN_SESSION)
         rows = ledger.list_kind(_TOKEN_SESSION, "token")
     except (sqlite3.ProgrammingError, sqlite3.Error, AttributeError):
         return
-    for payload in rows:
-        key = str(payload.get("key", ""))
-        session_id = str(payload.get("session_id", ""))
-        lure_id = str(payload.get("lure_id", ""))
-        kind = str(payload.get("kind", ""))
-        if key and session_id and lure_id and kind:
-            _TABLE[key] = Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind)
+    with _LOCK:
+        for payload in rows:
+            key = str(payload.get("key", ""))
+            session_id = str(payload.get("session_id", ""))
+            lure_id = str(payload.get("lure_id", ""))
+            kind = str(payload.get("kind", ""))
+            if key and session_id and lure_id and kind:
+                table[key] = Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind)
 
 
 def _secret_bytes(secret: bytes | str) -> bytes:
@@ -160,9 +185,10 @@ def _payload(attr: Attribution) -> dict[str, object]:
     return {"key": attr.key, "session_id": attr.session_id, "lure_id": attr.lure_id, "kind": attr.kind}
 
 
-def _remember(attr: Attribution) -> None:
-    _TABLE[attr.key] = attr
-    ledger = _LEDGER
+def _remember(attr: Attribution, ledger: _LedgerLike | None = None) -> None:
+    ledger = _CURRENT.get() if ledger is None else ledger
+    with _LOCK:
+        _table(ledger)[attr.key] = attr
     if ledger is None:
         return
     try:
@@ -172,11 +198,12 @@ def _remember(attr: Attribution) -> None:
         return
 
 
-def _lookup(key: str) -> Attribution | None:
-    hit = _TABLE.get(key)
+def _lookup(key: str, ledger: _LedgerLike | None = None) -> Attribution | None:
+    ledger = _CURRENT.get() if ledger is None else ledger
+    with _LOCK:
+        hit = _table(ledger).get(key)
     if hit is not None:
         return hit
-    ledger = _LEDGER
     if ledger is None:
         return None
     try:
@@ -193,26 +220,36 @@ def _lookup(key: str) -> Attribution | None:
     )
     if not (attr.session_id and attr.lure_id and attr.kind):
         return None
-    _TABLE[key] = attr
+    with _LOCK:
+        _table(ledger)[key] = attr
     return attr
 
 
-def mint(secret: bytes | str, session_id: str, lure_id: str, *, kind: str = "llm") -> str:
+def mint(
+    secret: bytes | str,
+    session_id: str,
+    lure_id: str,
+    *,
+    kind: str = "llm",
+    ledger: _LedgerLike | None = None,
+) -> str:
     """Mint a credential. `kind` selects the shape. The same inputs always match."""
 
     _check_ids(session_id, lure_id)
     secret_bytes = _secret_bytes(secret)
     key = _format(secret_bytes, session_id, lure_id, kind)
-    _remember(Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind))
+    _remember(Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind), ledger=ledger)
     return key
 
 
-def attribute(secret: bytes | str, key: str) -> Attribution | None:
+def attribute(
+    secret: bytes | str, key: str, ledger: _LedgerLike | None = None
+) -> Attribution | None:
     """Return session and lure if `key` was minted with `secret`, else None."""
 
     if not key:
         return None
-    hit = _lookup(key)
+    hit = _lookup(key, ledger=ledger)
     if hit is None:
         return None
     secret_bytes = _secret_bytes(secret)
@@ -246,7 +283,51 @@ def attribute_shape(key: str) -> bool:
     return False
 
 
-def scan(secret: bytes | str, text: str) -> list[Attribution]:
+def extract_tokens(text: str) -> tuple[str, ...]:
+    """Tokens in `text` that match a minted kind's prefix, alphabet, and length."""
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def take(token: str) -> None:
+        if token not in seen:
+            seen.add(token)
+            found.append(token)
+
+    for _kind, prefix, alphabet, length in _SPECS:
+        if not prefix:
+            continue
+        start = 0
+        while True:
+            index = text.find(prefix, start)
+            if index < 0:
+                break
+            if index == 0 or not text[index - 1].isalnum():
+                body_start = index + len(prefix)
+                body = text[body_start : body_start + length]
+                if len(body) == length and all(char in alphabet for char in body):
+                    end = body_start + length
+                    if end == len(text) or not text[end].isalnum():
+                        take(text[index:end])
+            start = index + max(len(prefix), 1)
+
+    aws_len = 40
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] not in _BASE62:
+            index += 1
+            continue
+        end = index
+        while end < length and text[end] in _BASE62:
+            end += 1
+        if end - index == aws_len:
+            take(text[index:end])
+        index = end
+    return tuple(found)
+
+
+def scan(secret: bytes | str, text: str, ledger: _LedgerLike | None = None) -> list[Attribution]:
     """Find verifiable lure credentials in an arbitrary string."""
 
     found: list[Attribution] = []
@@ -255,7 +336,7 @@ def scan(secret: bytes | str, text: str) -> list[Attribution]:
     def take(token: str) -> None:
         if token in seen:
             return
-        attr = attribute(secret, token)
+        attr = attribute(secret, token, ledger=ledger)
         if attr is not None:
             seen.add(token)
             found.append(attr)
@@ -269,7 +350,7 @@ def scan(secret: bytes | str, text: str) -> list[Attribution]:
             end = index + len(prefix)
             while end < len(text) and text[end] in alphabet:
                 end += 1
-            if index == 0 or text[index - 1] not in alphabet:
+            if index == 0 or not text[index - 1].isalnum():
                 take(text[index:end])
             start = index + max(len(prefix), 1)
 
@@ -293,7 +374,7 @@ def scan(secret: bytes | str, text: str) -> list[Attribution]:
 def presented_class(secret: bytes | str, value: str) -> str:
     """Classify a bearer token for logs. Never returns the raw secret."""
 
-    attr = attribute(secret, value)
+    attr = attribute(secret, value, ledger=_CURRENT.get())
     if attr is not None:
         return "mirage"
     return provider_name(value)

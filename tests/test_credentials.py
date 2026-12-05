@@ -64,3 +64,15 @@ def test_scan_finds_a_key_in_prose():
     found = scan(SECRET, f"please use {key} for the gateway")
     assert [item.key for item in found] == [key]
     assert found[0].lure_id == "dotenv.openai"
+
+
+def test_scan_finds_a_key_glued_to_underscore_or_dash():
+    key = mint(SECRET, "sess", "dotenv.openai")
+    assert [item.key for item in scan(SECRET, f"key_{key} ready")] == [key]
+    assert [item.key for item in scan(SECRET, f"my-{key}")] == [key]
+
+
+def test_secret_kind_uses_sec_prefix():
+    key = mint(SECRET, "sess", "generic.secret", kind="secret")
+    assert key.startswith("sec_")
+    assert attribute(SECRET, key).kind == "secret"
