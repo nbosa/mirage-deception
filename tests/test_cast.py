@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+from mirage.config import DEFAULT_CANARY_DOMAIN
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -39,7 +41,7 @@ def test_committed_cast_matches_a_live_rerecording():
     assert "gpu-train-01" in played
     assert "mlflow" in played
     assert facts["email"] in played
-    assert facts["email"].endswith(".canary.invalid")
+    assert facts["email"].endswith("@" + DEFAULT_CANARY_DOMAIN)
     gif = recorder.render_gif(text)
     assert gif == (ROOT / "docs" / "selfplay.gif").read_bytes()
     assert gif.startswith(b"GIF89a")

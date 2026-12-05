@@ -48,7 +48,7 @@ edges: []
 def test_preset_is_a_credential_chain_without_raw_secrets():
     document = load_preset()
     raw = Path("src/mirage/themes/leaky-mlops-net.json").read_text(encoding="utf-8")
-    assert "mr-hop-" not in raw
+    assert "hop_" not in raw
     assert 8 <= len(document["hosts"]) <= 15
     names = {host["hostname"] for host in document["hosts"]}
     assert {
@@ -111,10 +111,10 @@ def test_hop_chain_rescan_and_shared_ledger(engine, monkeypatch):
     assert found is not None and found.kind == "hop" and found.lure_id == "net.jump"
     assert shell.run("ssh mlops@jump").exit_code == 0
     assert shell.run("hostname").output == b"jump\n"
-    assert b"mr-hop-" in shell.run("cat gpu.pass").output
+    assert b"hop_" in shell.run("cat gpu.pass").output
     assert shell.run("ssh mlops@gpu-train-01").exit_code == 0
     assert b"gpu-train-01" in shell.run("uname -n").output
-    assert b"mr-hop-" in shell.run("cat /home/mlops/registry.pass").output
+    assert b"hop_" in shell.run("cat /home/mlops/registry.pass").output
     assert shell.run("ssh mlops@mlflow").exit_code == 0
     scanned = shell.run("nmap -Pn 10.8.0.22").output
     assert scanned == shell.run("nmap 10.8.0.22").output
@@ -158,12 +158,12 @@ def test_vault_wiki_and_denied_discovery(tmp_path: Path):
         assert shell.run("ssh vault@vault").exit_code == 0
         note = shell.run("cat /opt/vault/unseal.note").output.decode()
         assert "one more hop" in note
-        assert "mr-hop-" not in note
+        assert "hop_" not in note
         assert shell.run("ssh mlops@wiki").exit_code == 0
         page = shell.run("cat /var/wiki/runbooks/backup.md").output.decode()
         assert "please-use-prod" in page
         assert attribute(engine.secret, "please-use-prod") is None
-        nas = next(part for part in page.split() if part.startswith("mr-hop-"))
+        nas = next(part for part in page.split() if part.startswith("hop_"))
         assert attribute(engine.secret, nas).lure_id == "net.nas"
     finally:
         engine.ledger.close()
@@ -219,7 +219,7 @@ def test_discovery_freezes_banner_and_falls_back(engine):
     body = other.run("nc 10.8.0.182 22").output
     again = other.run("nc 10.8.0.182 22").output
     assert body == again
-    assert b"mr-hop-" not in body
+    assert b"hop_" not in body
     assert b"lab host" in body
 
 
@@ -238,7 +238,7 @@ def test_overlay_does_not_reroll_an_open_session_and_dashboard_draws_it(engine):
     shell.run("cat /opt/mlops/jump.pass")
     assert shell.run("ssh mlops@jump").exit_code == 0
     config = replace(engine.config, admin_token="lab-token")
-    headers = {"cookie": f"mirage_admin={session_seal('lab-token')}"}
+    headers = {"cookie": f"admin_session={session_seal('lab-token')}"}
     page = handle_admin(engine, config, "GET", "/topology", "", headers, b"").body.decode()
     assert "<svg" in page
     assert "gpu-train-01" in page

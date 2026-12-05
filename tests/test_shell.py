@@ -21,7 +21,10 @@ def test_shell_matches_http_and_does_not_reroll(engine):
     assert first.output == web.body == second.output
     unknown = shell.run("cat /var/notes/token.txt")
     web_unknown = engine.handle(request("GET", "/var/notes/token.txt"))
-    assert unknown.output == web_unknown.body or web_unknown.status == unknown.exit_code
+    # Unknown HTTP paths are a consistent gateway 404, not a shared catch-all
+    # with the shell filesystem.
+    assert web_unknown.status == 404
+    assert b"note=internal" not in web_unknown.body
     again = shell.run("cat /var/notes/token.txt")
     assert again.output == unknown.output
 

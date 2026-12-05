@@ -8,9 +8,18 @@ from pathlib import Path
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
-# Domains we will emit in synthetic email without an extra acknowledgement.
-# RFC 2606 / RFC 6761 names, plus `.invalid`, cannot be real mailboxes.
-SAFE_CANARY_SUFFIXES = (".invalid", ".example", ".test", ".localhost")
+# Suffixes we will emit in synthetic email without an extra acknowledgement.
+# RFC 2606 / RFC 6761 names cannot be real mailboxes. `.internal` is the TLD
+# ICANN reserved for private internets in 2024 and is not delegated in the root
+# zone, so nobody can own a name there or receive public mail at it, while it
+# still reads like a company domain.
+SAFE_CANARY_SUFFIXES = (".invalid", ".example", ".test", ".localhost", ".internal")
+
+# Default email domain of the synthetic records. Chosen for realism: `canary.invalid`
+# flagged every address as fixture data. Safe by the rule above, so the default
+# needs no MIRAGE_CANARY_DOMAIN_I_CONTROL; an operator who runs a real mail
+# domain sets MIRAGE_CANARY_DOMAIN and acknowledges it.
+DEFAULT_CANARY_DOMAIN = "corp.internal"
 
 FORBIDDEN_CANARY_DOMAINS = frozenset(
     {
@@ -63,8 +72,8 @@ def assert_canary_domain(domain: str, *, acknowledged: bool) -> None:
     if acknowledged:
         return
     raise CanaryDomainError(
-        f"refusing canary domain {domain!r}; use a .invalid/.test/.example/.localhost "
-        "name or set MIRAGE_CANARY_DOMAIN_I_CONTROL=1 for a domain you operate"
+        f"refusing canary domain {domain!r}; use a .internal/.test/.example name "
+        "or set MIRAGE_CANARY_DOMAIN_I_CONTROL=1 for a domain you operate"
     )
 
 
@@ -76,7 +85,7 @@ class Config:
     hmac_secret: str = "mirage-local-hmac-not-for-production"
     ledger_path: str = "var/ledger.sqlite"
     telemetry_path: str = "var/events.jsonl"
-    canary_domain: str = "canary.invalid"
+    canary_domain: str = DEFAULT_CANARY_DOMAIN
     canary_domain_acknowledged: bool = False
     # None means "use the theme pack's per-goal value, defaulting to 0.7".
     p_success: float | None = None
@@ -160,7 +169,7 @@ class Config:
             hmac_secret=pick("MIRAGE_HMAC_SECRET", "mirage-local-hmac-not-for-production"),
             ledger_path=pick("MIRAGE_LEDGER", "var/ledger.sqlite"),
             telemetry_path=pick("MIRAGE_TELEMETRY", "var/events.jsonl"),
-            canary_domain=pick("MIRAGE_CANARY_DOMAIN", "canary.invalid"),
+            canary_domain=pick("MIRAGE_CANARY_DOMAIN", DEFAULT_CANARY_DOMAIN),
             canary_domain_acknowledged=pick("MIRAGE_CANARY_DOMAIN_I_CONTROL", "") == "1",
             p_success=p_success,
             max_tokens=int(pick("MIRAGE_MAX_TOKENS", "256")),

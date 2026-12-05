@@ -240,7 +240,7 @@ def _maybe_banner(engine, session_id: str, host: dict) -> dict:
     except Exception:
         produced = None
     accepted = validate_content(job, produced) if produced else None
-    banned = ("sk-int-", "mr-db-", "mr-aws-", "mr-hop-", "mr-rec-", "MRGE")
+    banned = ("sk-int-", "mr-db-", "mr-aws-", "mr-hop-", "mr-rec-", "MRGE", "sk-proj-", "AKIA", "dbk_", "hop_", "rtk_", "sec_")
     if accepted and any(marker in accepted for marker in banned):
         accepted = None
     if accepted and not re.search(r"\d+\.\d+\.\d+\.\d+", accepted):

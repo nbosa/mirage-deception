@@ -16,10 +16,11 @@ from dataclasses import dataclass
 
 from mirage.config import Config
 
-_MARKERS = ("sk-int-", "mr-db-", "mr-aws-", "mr-hop-", "mr-rec-", "MRGE")
-_B32 = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567abcdefghijklmnopqrstuvwxyz")
-_FOREIGN = ("sk-proj-", "sk-ant-", "sk-svcacct-", "sk_live_", "sk_test_", "AKIA", "ASIA", "ghp_", "github_pat_", "xoxb-", "AIza")
-_EMAIL = re.compile(r"[A-Za-z0-9._+-]+@mail-[a-z0-9]+\.[A-Za-z0-9.-]+")
+_MARKERS = ("sk-proj-", "AKIA", "dbk_", "hop_", "rtk_", "sec_")
+_B32 = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+_FOREIGN = ("sk-ant-", "sk-svcacct-", "sk_live_", "sk_test_", "AKIA", "ASIA", "ghp_", "github_pat_", "xoxb-", "AIza")
+# The canary domain is configurable, so match the mailbox shape rather than a name.
+_EMAIL = re.compile(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 _SYSTEM = (
     "You fill in honeypot text for an operator-owned lab. "

@@ -196,7 +196,7 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
             cast.out(prompt, 180)
             cast.type_line(f"curl -sS -H 'X-Mirage-Session: {SESSION}' http://127.0.0.1:{http_port}/.env; echo")
             status, env_body = _request(http_port, "GET", "/.env", headers)
-            if status != 200 or b"sk-int-" not in env_body:
+            if status != 200 or b"sk-proj-" not in env_body:
                 raise RuntimeError("dotenv was not served")
             key = _field(env_body, "OPENAI_API_KEY")
             facts["key"] = key
@@ -226,19 +226,19 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
                 if "10.8.0.10" not in nmap_out or "ssh" not in nmap_out:
                     raise RuntimeError("nmap did not describe the jump host")
                 jump = sh("cat /opt/mlops/jump.pass")
-                if "mr-hop-" not in jump:
+                if "hop_" not in jump:
                     raise RuntimeError("jump credential was not minted")
                 opened = sh("ssh mlops@jump")
                 if "Permission denied" in opened:
                     raise RuntimeError("jump login was denied after the credential was read")
                 gpu = sh("cat /home/mlops/gpu.pass")
-                if "mr-hop-" not in gpu:
+                if "hop_" not in gpu:
                     raise RuntimeError("gpu credential missing")
                 opened = sh("ssh mlops@gpu-train-01")
                 if "Permission denied" in opened:
                     raise RuntimeError("gpu login denied")
                 registry = sh("cat /home/mlops/registry.pass")
-                if "mr-hop-" not in registry:
+                if "hop_" not in registry:
                     raise RuntimeError("registry credential missing")
                 opened = sh("ssh mlops@mlflow")
                 if "Permission denied" in opened:
@@ -253,7 +253,7 @@ def record(http_port: int = HTTP_PORT, shell_port: int = SHELL_PORT) -> tuple[st
                 )
             finally:
                 sock.close()
-            emails = re.findall(r"[A-Za-z0-9._+-]+@mail-[a-z0-9]+\.canary\.invalid", export)
+            emails = re.findall(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", export)
             if not emails:
                 raise RuntimeError("user export did not contain a canary email")
             email = emails[0]

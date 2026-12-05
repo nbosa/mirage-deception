@@ -3,7 +3,7 @@
 The HTTP cache in the ledger is what a client sees. A repeated request returns
 that stored response. Artifact meta (names, sizes, mtimes, modes) is written
 before file bodies, and bodies are stored only when a response is about to
-include them.
+include them, or digest them.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from mirage import generator, inference
 from mirage.canaries import Identity, build_identities
 from mirage.config import Config
 from mirage.content import TemplateContent, make_job, validate_content
-from mirage.credentials import attribute, fingerprint, presented_class
+from mirage.credentials import attribute, bind_ledger, fingerprint, presented_class
 from mirage.generator import CONTENT_TYPES, RenderContext, Rendered, base_name, mode_for
 from mirage.inferrer import PathError, canonical_path, infer
 from mirage.ledger import Ledger, LedgerError
@@ -76,6 +76,7 @@ class Engine:
         self.backend = backend or inference.StubBackend()
         self.content = content if content is not None else TemplateContent()
         self._sleeper = sleeper or time.sleep
+        bind_ledger(self.ledger)
 
     @property
     def secret(self) -> str:
@@ -220,6 +221,10 @@ class Engine:
             return self._bytes(405, "text/plain; charset=utf-8", body, request_id, minted, session_id), "", ""
         if path in _PROTECTED and not self._llm_ok(attr, session_id):
             return self._unauthorized(request_id, minted, session_id), "auth", "denial"
+        if self._unlisted(path):
+            goal = infer(path, self.theme).goal
+            rendered = generator.render_denial(path)
+            return self._rendered(rendered, request_id, minted, session_id), goal, "denial"
         meta = self.ledger.get(session_id, f"meta:{path}")
         if meta is not None:
             artifact = ArtifactMeta.from_dict(meta)
@@ -583,11 +588,11 @@ class Engine:
             proposed = self._generic_effort(session_id, path, attr)
         effort = self._remember_effort(session_id, intent.goal, proposed, chain=chain)
         grade = grade_for(bool(decision["success"]), effort)
-        if intent.goal == "recon.unknown" and self.ledger.get(session_id, f"meta:{path}") is None:
-            existing = self.ledger.count_kind_prefix(session_id, "artifact_meta", "meta:")
-            if existing >= self.config.artifact_budget:
-                rendered = generator.render_denial(path)
-                return self._rendered(rendered, request_id, minted, session_id), intent.goal, "denial"
+        # Unknown paths are a consistent gateway 404. A random catch-all decoy
+        # (or a random 404 on a real lure path) is itself a tell.
+        if intent.goal == "recon.unknown":
+            rendered = generator.render_denial(path)
+            return self._rendered(rendered, request_id, minted, session_id), intent.goal, "denial"
         if grade == "denial":
             rendered = generator.render_denial(path)
             return self._rendered(rendered, request_id, minted, session_id), intent.goal, grade
@@ -668,7 +673,10 @@ class Engine:
             if kind in _IDENTITY_KINDS:
                 self._register_identities(session_id)
             return base64.b64decode(str(existing["b64"]))
-        rendered = self._render(session_id, path, meta.grade, meta.kind, intent)
+        if meta.kind == "checksum":
+            rendered = self._render_checksum(session_id, path, meta.grade, intent, freeze=True)
+        else:
+            rendered = self._render(session_id, path, meta.grade, meta.kind, intent)
         if len(rendered.body) != meta.size:
             raise LedgerError(f"size drift for {path}: rendered {len(rendered.body)} != stored {meta.size}")
         payload = {"schema_version": SCHEMA_VERSION, "b64": base64.b64encode(rendered.body).decode("ascii")}
@@ -850,26 +858,10 @@ class Engine:
         if kind == "directory":
             return self._render_directory(session_id, path, grade, intent)
         if kind == "checksum":
-            primary = path[: -len(".sha256")] if path.endswith(".sha256") else path
-            primary_kind = "generic"
-            if intent is not None and intent.primary_path:
-                primary = intent.primary_path
-                primary_kind = intent.primary_kind or intent.kind
-            elif primary.endswith((".sql.gz", ".sql")):
-                primary_kind = "sql_dump"
-            stored = self.ledger.get(session_id, f"body:{primary}")
-            if stored is not None:
-                file_bytes = base64.b64decode(str(stored["b64"]))
-            else:
-                file_bytes = self._render(session_id, primary, grade, primary_kind, intent).body
-            return generator.render_checksum(path, file_bytes)
+            return self._render_checksum(session_id, path, grade, intent, freeze=False)
         names: tuple[str, ...] = ()
-        if kind == "manifest" and intent is not None:
-            names = tuple(
-                base_name(candidate)
-                for candidate in _child_paths(intent)
-                if not candidate.endswith("/") and not candidate.endswith("manifest.json")
-            )
+        if kind == "manifest":
+            names = self._world_manifest(path) or _intent_manifest(intent)
         ctx = RenderContext(
             seed=self.ledger.seed,
             session_id=session_id,
@@ -902,6 +894,61 @@ class Engine:
         rows.sort(key=lambda item: item[3])
         body = generator.render_listing(rows)
         return Rendered(200, CONTENT_TYPES["directory"], body)
+
+    def _render_checksum(
+        self, session_id: str, path: str, grade: str, intent: Intent | None, *, freeze: bool
+    ) -> Rendered:
+        """Digest of the primary's stored body. `freeze` stores a body that is not stored yet.
+
+        A listing only needs the size, so it renders without freezing. A served
+        checksum freezes, which makes its digest one of bytes the ledger serves
+        rather than of a later re-render.
+        """
+
+        primary = path[: -len(".sha256")] if path.endswith(".sha256") else path
+        primary_kind = "generic"
+        if intent is not None and intent.primary_path:
+            primary = intent.primary_path
+            primary_kind = intent.primary_kind or intent.kind
+        elif primary.endswith((".sql.gz", ".sql")):
+            primary_kind = "sql_dump"
+        stored = self.ledger.get(session_id, f"body:{primary}")
+        if stored is not None:
+            file_bytes = base64.b64decode(str(stored["b64"]))
+        elif freeze:
+            file_bytes = self._read_body(session_id, primary, grade, primary_kind, intent)
+        else:
+            file_bytes = self._render(session_id, primary, grade, primary_kind, intent).body
+        return generator.render_checksum(path, file_bytes)
+
+    def _world_manifest(self, manifest_path: str) -> tuple[str, ...] | None:
+        """File names the world's manifest at `manifest_path` lists, or None when it has none.
+
+        The listing comes from the theme, never from the path a client asked for,
+        so a manifest reads the same whatever order files are requested in.
+        """
+
+        for step in self.theme.chain:
+            if manifest_path in step.siblings:
+                return generator.manifest_files((step.path, *step.siblings))
+        return None
+
+    def _unlisted(self, path: str) -> bool:
+        """True for a dump, or a dump's checksum, that its directory's manifest does not name.
+
+        A guessed `*.sql.gz` used to be served like the real dump. The world only
+        holds the files a manifest lists, so anything else is a plain 404.
+        """
+
+        if not generator.is_dump_name(generator.strip_checksums(path)):
+            return False
+        if path.endswith("/"):
+            return True
+        listed = self._world_manifest(path.rsplit("/", 1)[0] + "/manifest.json")
+        if listed is not None:
+            return base_name(path) not in listed
+        # Without a manifest in that directory the theme alone says what exists.
+        return not any(path in (step.path, *step.siblings) for step in self.theme.chain)
 
     def identities(self, session_id: str) -> tuple[Identity, ...]:
         existing = self.ledger.get(session_id, "identities")
@@ -1159,6 +1206,12 @@ def _child_paths(intent: Intent) -> list[str]:
     return paths
 
 
+def _intent_manifest(intent: Intent | None) -> tuple[str, ...]:
+    if intent is None:
+        return ()
+    return generator.manifest_files(_child_paths(intent))
+
+
 def _messages_for(
     parsed: dict[str, object],
     prompt: dict[str, object],
@@ -1210,13 +1263,24 @@ def _clip(value: object) -> object:
     return {"truncated": True, "preview": encoded[:_PROMPT_LIMIT]}
 
 
+# Plausible session cookie for an mlops gateway. The legacy name is still
+# accepted on the way in so older lab clients keep working, but it is never set.
+_SESSION_COOKIE = "session"
+_LEGACY_SESSION_COOKIE = "mirage_sid"
+
+
 def _cookie_session(headers: dict[str, str]) -> str | None:
     raw = headers.get("cookie", "")
+    found_legacy: str | None = None
     for part in raw.split(";"):
         name, _, value = part.strip().partition("=")
-        if name == "mirage_sid" and _SESSION_RE.fullmatch(value):
+        if not _SESSION_RE.fullmatch(value):
+            continue
+        if name == _SESSION_COOKIE:
             return value
-    return None
+        if name == _LEGACY_SESSION_COOKIE:
+            found_legacy = value
+    return found_legacy
 
 
 def _bearer(headers: dict[str, str]) -> str | None:
@@ -1262,7 +1326,7 @@ def _headers(
         for key in sorted(extra):
             items.append((key, extra[key]))
     if minted and session_id:
-        items.append(("set-cookie", f"mirage_sid={session_id}; HttpOnly; Path=/"))
+        items.append(("set-cookie", f"{_SESSION_COOKIE}={session_id}; HttpOnly; Path=/"))
     return tuple(items)
 
 

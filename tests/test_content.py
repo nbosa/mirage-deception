@@ -29,7 +29,7 @@ class FakeContent:
         if self.mode == "foreign":
             return job.template_text + "\nAKIAIOSFODNN7EXAMPLE\n"
         if self.mode == "alter":
-            return job.template_text.replace("sk-int-", "sk-int-CHANGED")
+            return job.template_text.replace("sk-proj-", "sk-proj-CHANGED")
         return "GENERATED\n" + job.template_text
 
 
@@ -64,13 +64,13 @@ def test_rewrite_keeps_minted_key_and_does_not_reroll(engine):
 def test_altered_or_failed_output_falls_back_to_template(engine):
     engine.content = FakeContent("alter")
     altered = engine.handle(request("GET", "/.env", session="alter"))
-    assert b"sk-int-CHANGED" not in altered.body
+    assert b"sk-proj-CHANGED" not in altered.body
     assert attribute(engine.secret, _key(altered.body)) is not None
 
     engine.content = FakeContent("drop")
     dropped = engine.handle(request("GET", "/.env", session="drop"))
     assert b"no minted values" not in dropped.body
-    assert b"OPENAI_API_KEY=sk-int-" in dropped.body
+    assert b"OPENAI_API_KEY=sk-proj-" in dropped.body
 
     engine.content = FakeContent("boom")
     timed_out = engine.handle(request("GET", "/.env", session="boom"))
@@ -132,13 +132,13 @@ def test_validate_rejects_a_rewritten_key():
         grade="partial",
         path="/.env",
         session_id="sess",
-        template_text="OPENAI_API_KEY=sk-int-ABCDEF\n",
+        template_text="OPENAI_API_KEY=sk-proj-ABCDEF\n",
         prompt="skeleton",
-        required=("sk-int-ABCDEF",),
+        required=("sk-proj-ABCDEF",),
         forbidden=("operator-secret",),
         max_tokens=32,
     )
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\nnote\n") == "OPENAI_API_KEY=sk-int-ABCDEF\nnote\n"
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-CHANGED\n") is None
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\noperator-secret\n") is None
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\nAKIAIOSFODNN7EXAMPLE\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\nnote\n") == "OPENAI_API_KEY=sk-proj-ABCDEF\nnote\n"
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-CHANGED\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\noperator-secret\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\nAKIAIOSFODNN7EXAMPLE\n") is None

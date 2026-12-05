@@ -22,7 +22,7 @@ from mirage.engine import Engine
 from mirage.network import effective_topology, parse_topology_text, path_for, save_overlay, svg
 from mirage.types import HttpResponse
 
-_COOKIE = "mirage_admin"
+_COOKIE = "admin_session"
 
 
 class AdminDisabled(RuntimeError):

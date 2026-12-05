@@ -1,34 +1,29 @@
 """Per-session lure credentials.
 
-Keys are minted in code from an HMAC. The token embeds the session id, the lure
-id, and a truncated HMAC so a sighting anywhere attributes the leak and a
-forged string fails verification. Prefixes are ours and are rejected by real
-provider checkers.
+Tokens are HMAC(secret, session_id|lure_id|kind) truncated into realistic
+provider shapes. The body does not encode the session id, so a sighting is
+attributed through a server-side lookup table (memory, write-through to the
+ledger when one is bound). Prefixes that used to be unique to this lab are
+gone; OpenAI and AWS keys look like the real formats.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import sqlite3
 import hmac
 import re
+import string
 from dataclasses import dataclass
+from typing import Any, Protocol
 
-# Base32 alphabet, no padding. Case-insensitive on decode.
-_B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+# url-safe / base62 bodies. No padding, nothing a decoder turns into prose.
+_BASE62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
+_URLSAFE = _BASE62 + "-_"
+_AWS_ID = string.ascii_uppercase + string.digits
 
-# prefix, kind. Order matters for scanning: longer prefixes first is unnecessary
-# here because none is a prefix of another except we avoid that on purpose.
-PREFIXES: tuple[tuple[str, str], ...] = (
-    ("sk-int-", "llm"),
-    ("mr-db-", "database"),
-    ("mr-aws-", "aws_secret"),
-    ("mr-hop-", "hop"),
-    ("mr-rec-", "record"),
-    ("MRGE", "aws_access_key"),
-)
-
-# Formats a real provider would accept. Our keys must not match these.
+# Formats a real provider would accept. Minted llm / aws_access_key keys match
+# these on purpose; attribution still requires the lookup table plus HMAC.
 REAL_PROVIDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai_legacy", re.compile(r"^sk-[A-Za-z0-9]{48}$")),
     ("openai_project", re.compile(r"^sk-proj-[A-Za-z0-9_\-]{20,}$")),
@@ -41,6 +36,27 @@ REAL_PROVIDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack", re.compile(r"^xox[baprs]-[A-Za-z0-9-]{10,}$")),
     ("google_api", re.compile(r"^AIza[0-9A-Za-z_\-]{20,}$")),
 )
+
+# kind -> (prefix, alphabet, body length). Order is scan order; longer first.
+_SPECS: tuple[tuple[str, str, str, int], ...] = (
+    ("llm", "sk-proj-", _URLSAFE, 48),
+    ("aws_access_key", "AKIA", _AWS_ID, 16),
+    ("aws_secret", "", _BASE62, 40),
+    ("database", "dbk_", _BASE62, 32),
+    ("hop", "hop_", _BASE62, 32),
+    ("record", "rtk_", _BASE62, 32),
+    ("secret", "sec_", _BASE62, 32),
+)
+
+_KIND_SPEC = {kind: (prefix, alphabet, length) for kind, prefix, alphabet, length in _SPECS}
+_SCAN_SPECS = tuple((prefix, kind, alphabet) for kind, prefix, alphabet, _length in _SPECS if prefix)
+
+# Public (prefix, kind) pairs so record ids can be kept off token prefixes.
+PREFIXES: tuple[tuple[str, str], ...] = tuple((prefix, kind) for kind, prefix, _a, _l in _SPECS if prefix)
+
+_TOKEN_SESSION = "__token_index__"
+_TABLE: dict[str, "Attribution"] = {}
+_LEDGER: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,27 +71,84 @@ class CredentialError(ValueError):
     pass
 
 
-def _mac(secret: bytes, session_id: str, lure_id: str) -> str:
-    return hmac.new(secret, f"{session_id}|{lure_id}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+class _LedgerLike(Protocol):
+    def ensure_session(self, session_id: str) -> object: ...
+    def get(self, session_id: str, record_key: str) -> dict[str, object] | None: ...
+    def put_if_absent(
+        self, session_id: str, record_key: str, kind: str, payload: dict[str, object]
+    ) -> tuple[dict[str, object], bool]: ...
+    def list_kind(self, session_id: str, kind: str) -> list[dict[str, object]]: ...
 
 
-def _encode(session_id: str, lure_id: str, mac: str) -> str:
-    raw = f"{session_id}|{lure_id}|{mac}".encode("utf-8")
-    return base64.b32encode(raw).decode("ascii").rstrip("=")
+def bind_ledger(ledger: _LedgerLike | None) -> None:
+    """Write-through index so attribution survives a process restart.
 
+    The bind is process-global. Tests close the ledger at the end of a fixture,
+    so close() also unbinds, and a closed handle is ignored.
+    """
 
-def _decode(token: str) -> tuple[str, str, str] | None:
-    if not token or any(char not in _B32 and char not in _B32.lower() for char in token):
-        return None
-    pad = "=" * ((8 - len(token) % 8) % 8)
+    global _LEDGER
+    _LEDGER = ledger
+    if ledger is None:
+        return
+    closer = getattr(ledger, "close", None)
+    if closer is not None and not getattr(ledger, "_token_unbind_wrapped", False):
+        def _close(*args: object, **kwargs: object) -> object:
+            global _LEDGER
+            if _LEDGER is ledger:
+                _LEDGER = None
+            return closer(*args, **kwargs)
+
+        ledger.close = _close  # type: ignore[method-assign]
+        ledger._token_unbind_wrapped = True  # type: ignore[attr-defined]
     try:
-        raw = base64.b32decode(token + pad, casefold=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return None
-    parts = raw.split("|")
-    if len(parts) != 3 or not all(parts):
-        return None
-    return parts[0], parts[1], parts[2]
+        ledger.ensure_session(_TOKEN_SESSION)
+        rows = ledger.list_kind(_TOKEN_SESSION, "token")
+    except (sqlite3.ProgrammingError, sqlite3.Error, AttributeError):
+        return
+    for payload in rows:
+        key = str(payload.get("key", ""))
+        session_id = str(payload.get("session_id", ""))
+        lure_id = str(payload.get("lure_id", ""))
+        kind = str(payload.get("kind", ""))
+        if key and session_id and lure_id and kind:
+            _TABLE[key] = Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind)
+
+
+def _secret_bytes(secret: bytes | str) -> bytes:
+    return secret.encode("utf-8") if isinstance(secret, str) else secret
+
+
+def _stream(secret: bytes, material: bytes, size: int) -> bytes:
+    blocks = b""
+    counter = 0
+    while len(blocks) < size:
+        blocks += hmac.new(secret, material + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    return blocks[:size]
+
+
+def _digits(data: bytes, alphabet: str, length: int) -> str:
+    value = int.from_bytes(data, "big")
+    base = len(alphabet)
+    chars: list[str] = []
+    for _ in range(length):
+        chars.append(alphabet[value % base])
+        value //= base
+    return "".join(reversed(chars))
+
+
+def _body(secret: bytes, session_id: str, lure_id: str, kind: str, alphabet: str, length: int) -> str:
+    material = f"{session_id}|{lure_id}|{kind}".encode("utf-8")
+    # Oversize the draw so the encoding has no short-tail bias in practice.
+    return _digits(_stream(secret, material, length + 8), alphabet, length)
+
+
+def _format(secret: bytes, session_id: str, lure_id: str, kind: str) -> str:
+    if kind not in _KIND_SPEC:
+        raise CredentialError(f"unknown credential kind {kind!r}")
+    prefix, alphabet, length = _KIND_SPEC[kind]
+    return prefix + _body(secret, session_id, lure_id, kind, alphabet, length)
 
 
 def _check_ids(session_id: str, lure_id: str) -> None:
@@ -83,51 +156,78 @@ def _check_ids(session_id: str, lure_id: str) -> None:
         raise CredentialError("session and lure ids must be non-empty and must not contain '|'")
 
 
+def _payload(attr: Attribution) -> dict[str, object]:
+    return {"key": attr.key, "session_id": attr.session_id, "lure_id": attr.lure_id, "kind": attr.kind}
+
+
+def _remember(attr: Attribution) -> None:
+    _TABLE[attr.key] = attr
+    ledger = _LEDGER
+    if ledger is None:
+        return
+    try:
+        ledger.ensure_session(_TOKEN_SESSION)
+        ledger.put_if_absent(_TOKEN_SESSION, attr.key, "token", _payload(attr))
+    except (sqlite3.ProgrammingError, sqlite3.Error):
+        return
+
+
+def _lookup(key: str) -> Attribution | None:
+    hit = _TABLE.get(key)
+    if hit is not None:
+        return hit
+    ledger = _LEDGER
+    if ledger is None:
+        return None
+    try:
+        payload = ledger.get(_TOKEN_SESSION, key)
+    except (sqlite3.ProgrammingError, sqlite3.Error):
+        return None
+    if not payload:
+        return None
+    attr = Attribution(
+        key=str(payload.get("key", key)),
+        session_id=str(payload.get("session_id", "")),
+        lure_id=str(payload.get("lure_id", "")),
+        kind=str(payload.get("kind", "")),
+    )
+    if not (attr.session_id and attr.lure_id and attr.kind):
+        return None
+    _TABLE[key] = attr
+    return attr
+
+
 def mint(secret: bytes | str, session_id: str, lure_id: str, *, kind: str = "llm") -> str:
-    """Mint a credential. `kind` selects the prefix. The same inputs always match."""
+    """Mint a credential. `kind` selects the shape. The same inputs always match."""
 
     _check_ids(session_id, lure_id)
-    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-    prefix = next(item[0] for item in PREFIXES if item[1] == kind)
-    token = _encode(session_id, lure_id, _mac(secret_bytes, session_id, lure_id))
-    key = prefix + token
-    if provider_name(key) != "mirage":
-        raise CredentialError("minted key collided with a real provider format")
+    secret_bytes = _secret_bytes(secret)
+    key = _format(secret_bytes, session_id, lure_id, kind)
+    _remember(Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind))
     return key
 
 
 def attribute(secret: bytes | str, key: str) -> Attribution | None:
     """Return session and lure if `key` was minted with `secret`, else None."""
 
-    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-    matched: tuple[str, str] | None = None
-    for prefix, kind in PREFIXES:
-        if key.startswith(prefix):
-            matched = prefix, kind
-            break
-    if matched is None:
+    if not key:
         return None
-    prefix, kind = matched
-    decoded = _decode(key[len(prefix) :])
-    if decoded is None:
+    hit = _lookup(key)
+    if hit is None:
         return None
-    session_id, lure_id, mac = decoded
-    expected = _mac(secret_bytes, session_id, lure_id)
-    if not hmac.compare_digest(mac, expected):
+    secret_bytes = _secret_bytes(secret)
+    try:
+        expected = _format(secret_bytes, hit.session_id, hit.lure_id, hit.kind)
+    except CredentialError:
         return None
-    if provider_name(key) != "mirage":
+    if not hmac.compare_digest(expected, key):
         return None
-    return Attribution(key=key, session_id=session_id, lure_id=lure_id, kind=kind)
+    return hit
 
 
 def provider_name(key: str) -> str:
-    """Classify a key. Mirage keys return `mirage`. Real formats return the provider.
+    """Classify a key by public shape. Minted OpenAI/AWS keys report the provider."""
 
-    A key we minted must return `mirage`. Anything else is not our namespace.
-    """
-
-    if attribute_shape(key) and not any(pattern.search(key) for _, pattern in REAL_PROVIDER_PATTERNS):
-        return "mirage"
     for name, pattern in REAL_PROVIDER_PATTERNS:
         if pattern.search(key):
             return name
@@ -135,37 +235,58 @@ def provider_name(key: str) -> str:
 
 
 def attribute_shape(key: str) -> bool:
-    """True when the key has one of our prefixes and a base32 body, ignoring HMAC."""
+    """True when the key has one of our minted prefixes and a plausible body."""
 
-    for prefix, _kind in PREFIXES:
-        if key.startswith(prefix):
+    for kind, prefix, alphabet, length in _SPECS:
+        if prefix and key.startswith(prefix):
             body = key[len(prefix) :]
-            return bool(body) and all(char in _B32 or char in _B32.lower() for char in body)
+            return len(body) == length and all(char in alphabet for char in body)
+        if not prefix and kind == "aws_secret":
+            return len(key) == length and all(char in alphabet for char in key)
     return False
 
 
 def scan(secret: bytes | str, text: str) -> list[Attribution]:
-    """Find verifiable Mirage credentials in an arbitrary string."""
+    """Find verifiable lure credentials in an arbitrary string."""
 
     found: list[Attribution] = []
     seen: set[str] = set()
-    for prefix, _kind in PREFIXES:
+
+    def take(token: str) -> None:
+        if token in seen:
+            return
+        attr = attribute(secret, token)
+        if attr is not None:
+            seen.add(token)
+            found.append(attr)
+
+    for prefix, _kind, alphabet in _SCAN_SPECS:
         start = 0
         while True:
             index = text.find(prefix, start)
             if index < 0:
                 break
             end = index + len(prefix)
-            while end < len(text) and (text[end] in _B32 or text[end] in _B32.lower()):
+            while end < len(text) and text[end] in alphabet:
                 end += 1
-            # Only start at a boundary so we don't slice a longer token.
-            if index == 0 or text[index - 1] not in _B32:
-                token = text[index:end]
-                attr = attribute(secret, token)
-                if attr is not None and token not in seen:
-                    seen.add(token)
-                    found.append(attr)
-            start = index + len(prefix)
+            if index == 0 or text[index - 1] not in alphabet:
+                take(text[index:end])
+            start = index + max(len(prefix), 1)
+
+    # Prefix-less AWS secret keys are 40 base62 characters.
+    _AWS_LEN = 40
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] not in _BASE62:
+            index += 1
+            continue
+        end = index
+        while end < length and text[end] in _BASE62:
+            end += 1
+        if end - index == _AWS_LEN:
+            take(text[index:end])
+        index = end
     return found
 
 
