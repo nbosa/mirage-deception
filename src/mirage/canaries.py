@@ -1,10 +1,13 @@
 """Synthetic identities. Consistent across tables. Never real personal data.
 
 Thai national IDs are generated so the official checksum digit is wrong.
-Phone numbers sit in the NANP 555-0100–0199 range reserved for fiction.
-Card numbers use the published Visa test BIN 411111 and a valid Luhn digit
-so they look like PANs and still cannot be live accounts.
-Emails use the configured canary domain.
+Phone numbers are +66 mobile shapes. Thailand reserves no range for fiction, so
+a number can coincide with a real one; nothing in Mirage dials or texts.
+Card numbers are Luhn-valid on public Thai issuer BINs, never the 411111 test
+BIN. The digits after the BIN are random: Mirage never looks up or uses a PAN.
+Emails are corporate mailboxes on the configured canary domain.
+Record references (CUST-, ORD-) and credential tokens (credentials.PREFIXES)
+have disjoint prefixes, so a record id never looks like a token.
 """
 
 from __future__ import annotations
@@ -12,22 +15,58 @@ from __future__ import annotations
 import random
 from dataclasses import asdict, dataclass
 
-from mirage.credentials import mint
+from mirage.credentials import PREFIXES, mint
 from mirage.seeding import sha256_bytes
 
-# Placeholder names in the sense of "John Doe", not records of people.
+# Ordinary Thai given/family names, not dictionary words for "example" or "test".
 _NAMES: tuple[tuple[str, str, str, str], ...] = (
     ("สมชาย", "ใจดี", "somchai", "jaidee"),
     ("สมหญิง", "รักเรียน", "somying", "rakrian"),
-    ("อานนท์", "ทดสอบ", "anon", "thotsop"),
-    ("วิไล", "ตัวอย่าง", "wilai", "tuayang"),
-    ("กิตติ", "คุณสมบัติ", "kitti", "khunsombat"),
-    ("พิมพ์", "ไม่จริง", "pim", "maijing"),
-    ("ชัย", "สมมติ", "chai", "sommut"),
-    ("นภา", "จำลอง", "napa", "jamlong"),
+    ("อานนท์", "ศรีสุข", "anon", "srisuk"),
+    ("วิไล", "วงศ์ทอง", "wilai", "wongthong"),
+    ("กิตติ", "บุญมี", "kitti", "boonmee"),
+    ("พิมพ์", "แก้วมณี", "pim", "kaewmanee"),
+    ("ชัย", "วัฒนา", "chai", "wattana"),
+    ("นภา", "สุขใจ", "napa", "sukjai"),
 )
 
+# (street, khwaeng) pairs a Bangkok office directory would use.
+_STREETS: tuple[tuple[str, str], ...] = (
+    ("Soi Sukhumvit 39", "Khlong Tan Nuea"),
+    ("Soi Thonglor 10", "Khlong Tan Nuea"),
+    ("Thanon Rama IV", "Khlong Toei"),
+    ("Thanon Phahonyothin", "Samsen Nai"),
+    ("Soi Ari 4", "Thanon Phaya Thai"),
+    ("Thanon Silom", "Suriyawong"),
+    ("Soi Ekamai 8", "Khlong Tan Nuea"),
+    ("Thanon Asok Montri", "Khlong Toei Nuea"),
+)
+
+# The published Visa test BIN. It must never appear in minted data.
 TEST_BIN = "411111"
+
+# (issuer prefix, network) of Thai-issued cards, as listed in public BIN tables.
+# A real customer mix is mostly Visa and Mastercard with some JCB.
+_CARD_BINS: tuple[tuple[str, str], ...] = (
+    ("404871", "visa"),
+    ("462288", "visa"),
+    ("422182", "visa"),
+    ("434076", "visa"),
+    ("521881", "mastercard"),
+    ("270680", "mastercard"),
+    ("356342", "jcb"),
+    ("356989", "jcb"),
+)
+
+# Thai mobile numbers drop the domestic 0: +66, then 8 or 9, then eight digits.
+_MOBILE_HEADS = ("8", "9")
+
+# Record references. Uppercase and dashed; no credential prefix looks like them.
+RECORD_ID_PREFIX = "CUST"
+ORDER_ID_PREFIX = "ORD"
+
+_TOKEN_PREFIXES = tuple(prefix for prefix, _kind in PREFIXES)
+_RECORD_PREFIXES = (RECORD_ID_PREFIX + "-", ORDER_ID_PREFIX + "-")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,25 +140,59 @@ def luhn_ok(number: str) -> bool:
     return luhn_check_digit(number[:-1]) == number[-1]
 
 
-def test_pan(rng: random.Random) -> str:
-    """16-digit PAN on the Visa test BIN 411111."""
+def card_network(pan: str) -> str:
+    """Network a PAN's leading digits announce, or `unknown` outside known ranges."""
 
-    body = TEST_BIN + "".join(str(rng.randrange(0, 10)) for _ in range(9))
+    two = int(pan[:2])
+    if pan.startswith("4"):
+        return "visa"
+    if two in (34, 37):
+        return "amex"
+    if pan.startswith("35") and 28 <= int(pan[2:4]) <= 89:
+        return "jcb"
+    if 51 <= two <= 55 or 2221 <= int(pan[:4]) <= 2720:
+        return "mastercard"
+    return "unknown"
+
+
+def card_pan(rng: random.Random, issuer: str, network: str, length: int = 16) -> str:
+    """Luhn-valid PAN on `issuer`. The digits after the issuer prefix are random."""
+
+    if not issuer.isdigit() or not 6 <= len(issuer) < length:
+        raise ValueError("issuer prefix must be digits, shorter than the PAN")
+    body = issuer + "".join(str(rng.randrange(0, 10)) for _ in range(length - len(issuer) - 1))
     pan = body + luhn_check_digit(body)
-    if not pan.startswith(TEST_BIN) or not luhn_ok(pan):
-        raise RuntimeError("test PAN guard failed")
+    if not luhn_ok(pan) or pan.startswith(TEST_BIN) or card_network(pan) != network:
+        raise RuntimeError("card PAN guard failed")
     return pan
 
 
-def fictional_phone(rng: random.Random, used: set[str]) -> str:
-    """+1-555-01xx, the NANP range reserved for fiction. 555-0100 through 555-0199."""
+def thai_mobile(rng: random.Random, used: set[str]) -> str:
+    """E.164 Thai mobile number: +66, then 8 or 9, then eight random digits."""
 
     for _ in range(200):
-        phone = f"+1-555-01{rng.randrange(0, 100):02d}"
+        phone = "+66" + rng.choice(_MOBILE_HEADS) + "".join(str(rng.randrange(0, 10)) for _ in range(8))
         if phone not in used:
             used.add(phone)
             return phone
-    raise RuntimeError("exhausted fictional phone range")
+    raise RuntimeError("exhausted phone attempts")
+
+
+def mailbox(index: int, given_latin: str, family_latin: str, domain: str) -> str:
+    """`first.last` on the canary domain. A repeated name gets a number, as a real directory does."""
+
+    clash = index // len(_NAMES)
+    return f"{given_latin}.{family_latin}{'' if clash == 0 else clash + 1}@{domain}"
+
+
+def _check_prefixes(record_id: str, order_id: str, token: str) -> None:
+    """A record reference and a credential token must never share a prefix."""
+
+    for value in (record_id, order_id):
+        if not value.startswith(_RECORD_PREFIXES) or value.startswith(_TOKEN_PREFIXES):
+            raise RuntimeError("record prefix guard failed")
+    if token.startswith(_RECORD_PREFIXES):
+        raise RuntimeError("token prefix guard failed")
 
 
 def _rng(seed: str, session_id: str) -> random.Random:
@@ -140,15 +213,27 @@ def build_identities(
     if count < 1:
         raise ValueError("count must be >= 1")
     rng = _rng(seed, session_id)
+    issuers = list(_CARD_BINS)
+    rng.shuffle(issuers)
+    names = list(_NAMES)
+    rng.shuffle(names)
+    streets = list(_STREETS)
+    rng.shuffle(streets)
     used_phones: set[str] = set()
+    used_orders: set[int] = set()
     people: list[Identity] = []
     for index in range(count):
-        given, family, latin_given, latin_family = _NAMES[index % len(_NAMES)]
-        record_id = f"row-{index + 1}"
-        lure = f"record.{index + 1}"
-        token = mint(secret, session_id, lure, kind="record")
-        slug = "".join(char for char in token.lower() if char.isalnum())[:20]
-        local = f"{latin_given}.{latin_family}+{token.lower()}"
+        given, family, latin_given, latin_family = names[index % len(names)]
+        number = 1001 + index
+        record_id = f"{RECORD_ID_PREFIX}-{number}"
+        token = mint(secret, session_id, f"record.{index + 1}", kind="record")
+        while True:
+            order = rng.randrange(100_000, 1_000_000)
+            if order not in used_orders:
+                used_orders.add(order)
+                break
+        issuer, network = issuers[index % len(issuers)]
+        _check_prefixes(record_id, f"{ORDER_ID_PREFIX}-{order}", token)
         people.append(
             Identity(
                 record_id=record_id,
@@ -156,13 +241,17 @@ def build_identities(
                 family_name=family,
                 given_name_latin=latin_given,
                 family_name_latin=latin_family,
-                email=f"{local}@mail-{slug}.{domain}",
-                phone=fictional_phone(rng, used_phones),
+                email=mailbox(index, latin_given, latin_family, domain),
+                phone=thai_mobile(rng, used_phones),
                 national_id=failing_thai_id(rng),
-                card_pan=test_pan(rng),
+                card_pan=card_pan(rng, issuer, network),
                 token=token,
-                address=f"{100 + index}/1 Soi Tuayang Khwaeng Tuayang Bangkok",
-                order_id=f"order-{1001 + index}",
+                address=(
+                    f"{rng.randrange(8, 200)}/{rng.randrange(1, 20)} "
+                    f"{streets[index % len(streets)][0]} "
+                    f"Khwaeng {streets[index % len(streets)][1]} Bangkok"
+                ),
+                order_id=f"{ORDER_ID_PREFIX}-{order}",
             )
         )
     return tuple(people)

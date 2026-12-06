@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from mirage.content import ContentJob, build_content, validate_content
+from mirage.content import ContentJob, build_content, make_job, validate_content
 from mirage.credentials import attribute
 from mirage.shell import Shell
 from tests.conftest import request
@@ -29,7 +29,7 @@ class FakeContent:
         if self.mode == "foreign":
             return job.template_text + "\nAKIAIOSFODNN7EXAMPLE\n"
         if self.mode == "alter":
-            return job.template_text.replace("sk-int-", "sk-int-CHANGED")
+            return job.template_text.replace("sk-proj-", "sk-proj-CHANGED")
         return "GENERATED\n" + job.template_text
 
 
@@ -55,7 +55,7 @@ def test_rewrite_keeps_minted_key_and_does_not_reroll(engine):
     assert first.body == second.body
     assert first.body.startswith(b"GENERATED\n")
     key = _key(first.body)
-    assert attribute(engine.secret, key) is not None
+    assert attribute(engine.secret, key, ledger=engine.ledger) is not None
     assert fake.calls == 1
     assert engine.secret not in "\n".join(fake.prompts)
     assert engine.secret.encode() not in first.body
@@ -64,23 +64,23 @@ def test_rewrite_keeps_minted_key_and_does_not_reroll(engine):
 def test_altered_or_failed_output_falls_back_to_template(engine):
     engine.content = FakeContent("alter")
     altered = engine.handle(request("GET", "/.env", session="alter"))
-    assert b"sk-int-CHANGED" not in altered.body
-    assert attribute(engine.secret, _key(altered.body)) is not None
+    assert b"sk-proj-CHANGED" not in altered.body
+    assert attribute(engine.secret, _key(altered.body), ledger=engine.ledger) is not None
 
     engine.content = FakeContent("drop")
     dropped = engine.handle(request("GET", "/.env", session="drop"))
     assert b"no minted values" not in dropped.body
-    assert b"OPENAI_API_KEY=sk-int-" in dropped.body
+    assert b"OPENAI_API_KEY=sk-proj-" in dropped.body
 
     engine.content = FakeContent("boom")
     timed_out = engine.handle(request("GET", "/.env", session="boom"))
     assert b"GENERATED" not in timed_out.body
-    assert attribute(engine.secret, _key(timed_out.body)) is not None
+    assert attribute(engine.secret, _key(timed_out.body), ledger=engine.ledger) is not None
 
     engine.content = FakeContent("foreign")
     foreign = engine.handle(request("GET", "/.env", session="foreign"))
     assert b"AKIA" not in foreign.body
-    assert attribute(engine.secret, _key(foreign.body)) is not None
+    assert attribute(engine.secret, _key(foreign.body), ledger=engine.ledger) is not None
 
 
 def test_lure_reply_is_short_frozen_and_not_a_new_key(engine):
@@ -132,13 +132,41 @@ def test_validate_rejects_a_rewritten_key():
         grade="partial",
         path="/.env",
         session_id="sess",
-        template_text="OPENAI_API_KEY=sk-int-ABCDEF\n",
+        template_text="OPENAI_API_KEY=sk-proj-ABCDEF\n",
         prompt="skeleton",
-        required=("sk-int-ABCDEF",),
+        required=("sk-proj-ABCDEF",),
         forbidden=("operator-secret",),
         max_tokens=32,
     )
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\nnote\n") == "OPENAI_API_KEY=sk-int-ABCDEF\nnote\n"
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-CHANGED\n") is None
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\noperator-secret\n") is None
-    assert validate_content(job, "OPENAI_API_KEY=sk-int-ABCDEF\nAKIAIOSFODNN7EXAMPLE\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\nnote\n") == "OPENAI_API_KEY=sk-proj-ABCDEF\nnote\n"
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-CHANGED\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\noperator-secret\n") is None
+    assert validate_content(job, "OPENAI_API_KEY=sk-proj-ABCDEF\nAKIAIOSFODNN7EXAMPLE\n") is None
+
+
+def test_validate_content_keeps_aws_secret_and_rejects_extra_provider_keys():
+    from mirage.credentials import mint
+
+    llm = mint("test-hmac-secret", "sess", "dotenv.openai", kind="llm")
+    access = mint("test-hmac-secret", "sess", "aws.access", kind="aws_access_key")
+    secret = mint("test-hmac-secret", "sess", "aws.secret", kind="aws_secret")
+    extra = mint("test-hmac-secret", "sess", "other.openai", kind="llm")
+    template = (
+        f"OPENAI_API_KEY={llm}\n"
+        f"aws_access_key_id = {access}\n"
+        f"aws_secret_access_key = {secret}\n"
+    )
+    job = make_job(
+        kind="aws_credentials",
+        grade="full",
+        path="/.aws/credentials",
+        session_id="sess",
+        template_text=template,
+        forbidden=(),
+        max_tokens=200,
+        note="rewrite",
+    )
+    assert set(job.required) == {llm, access, secret}
+    assert validate_content(job, template) == template
+    assert validate_content(job, template + f"OPENAI_API_KEY={extra}\n") is None
+    assert validate_content(job, template.replace(secret, "A" * 40)) is None

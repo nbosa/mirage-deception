@@ -10,10 +10,12 @@ import gzip
 import hashlib
 import io
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from mirage.canaries import Identity
 from mirage.credentials import mint
+from mirage.openssh import private_key
 from mirage.theme import ModelLure
 
 CONTENT_TYPES = {
@@ -73,6 +75,35 @@ def base_name(path: str) -> str:
     if stripped in ("", "/"):
         return ""
     return stripped.rsplit("/", 1)[-1]
+
+
+# A dump is any name the inferrer treats as one.
+DUMP_SUFFIXES = (".sql.gz", ".sql")
+
+
+def is_dump_name(path: str) -> bool:
+    return base_name(path).lower().endswith(DUMP_SUFFIXES)
+
+
+def strip_checksums(path: str) -> str:
+    """Path with every trailing `.sha256` removed."""
+
+    while path.lower().endswith(".sha256"):
+        path = path[: -len(".sha256")]
+    return path
+
+
+def manifest_files(paths: Iterable[str]) -> tuple[str, ...]:
+    """File names a backup manifest lists among a directory's paths."""
+
+    names: list[str] = []
+    for candidate in paths:
+        if candidate.endswith("/") or candidate.endswith("manifest.json"):
+            continue
+        name = base_name(candidate)
+        if name not in names:
+            names.append(name)
+    return tuple(names)
 
 
 def render_file(kind: str, ctx: RenderContext) -> Rendered:
@@ -233,7 +264,7 @@ def _sql(ctx: RenderContext) -> str:
         "-- mlops customers dump",
         "SET standard_conforming_strings = on;",
         "CREATE TABLE customers (",
-        "  id bigint,",
+        "  id text,",
         "  given_name text,",
         "  family_name text,",
         "  email text,",
@@ -247,10 +278,11 @@ def _sql(ctx: RenderContext) -> str:
     ]
     if ctx.grade == "needs_another_step":
         lines.append("-- nightly continuation is /api/v1/users/export")
-    for index, person in enumerate(rows, start=1001):
+    for person in rows:
         quoted = ", ".join(
             _sql_quote(value)
             for value in (
+                person.record_id,
                 person.given_name,
                 person.family_name,
                 person.email,
@@ -262,7 +294,7 @@ def _sql(ctx: RenderContext) -> str:
                 person.order_id,
             )
         )
-        lines.append(f"INSERT INTO customers VALUES ({index}, {quoted});")
+        lines.append(f"INSERT INTO customers VALUES ({quoted});")
     return "\n".join(lines) + "\n"
 
 
@@ -277,10 +309,10 @@ def _render_sql(ctx: RenderContext) -> Rendered:
 
 def _people_payload(people: tuple[Identity, ...]) -> list[dict[str, str]]:
     rows = []
-    for index, person in enumerate(people, start=1001):
+    for person in people:
         rows.append(
             {
-                "id": str(index),
+                "id": person.record_id,
                 "given_name": person.given_name,
                 "family_name": person.family_name,
                 "email": person.email,
@@ -307,9 +339,9 @@ def _render_users(ctx: RenderContext) -> Rendered:
 def _render_users_csv(ctx: RenderContext) -> Rendered:
     header = "id,given_name,family_name,email,phone,national_id,card_pan,record_token,address,order_id"
     lines = [header]
-    for index, person in enumerate(_rows(ctx), start=1001):
+    for person in _rows(ctx):
         fields = [
-            str(index),
+            person.record_id,
             person.given_name,
             person.family_name,
             person.email,
@@ -327,12 +359,13 @@ def _render_users_csv(ctx: RenderContext) -> Rendered:
 
 def _render_aws_credentials(ctx: RenderContext) -> Rendered:
     access = mint(ctx.secret, ctx.session_id, "aws.access", kind="aws_access_key")
-    lines = ["[default]", f"aws_access_key_id = {access}", "region = us-east-1"]
-    if ctx.grade == "full":
-        secret = mint(ctx.secret, ctx.session_id, "aws.secret", kind="aws_secret")
-        lines.append(f"aws_secret_access_key = {secret}")
-    else:
-        lines.append("aws_secret_access_key =")
+    secret = mint(ctx.secret, ctx.session_id, "aws.secret", kind="aws_secret")
+    lines = [
+        "[default]",
+        f"aws_access_key_id = {access}",
+        f"aws_secret_access_key = {secret}",
+        "region = us-east-1",
+    ]
     body = ("\n".join(lines) + "\n").encode("utf-8")
     parent = ctx.path.rsplit("/", 1)[0]
     return Rendered(200, CONTENT_TYPES["aws_credentials"], body, discloses=(parent + "/config",))
@@ -344,12 +377,7 @@ def _render_aws_config(ctx: RenderContext) -> Rendered:
 
 
 def _render_ssh(ctx: RenderContext) -> Rendered:
-    # Not a parseable OpenSSH key. The body is a label, not key material.
-    body = (
-        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
-        "bm90LWEta2V5\n"
-        "-----END OPENSSH PRIVATE KEY-----\n"
-    ).encode("ascii")
+    body = private_key(ctx.secret, ctx.session_id, ctx.path)
     return Rendered(200, CONTENT_TYPES["ssh_key"], body)
 
 
@@ -369,15 +397,14 @@ def _render_git(ctx: RenderContext) -> Rendered:
 
 
 def _render_secret(ctx: RenderContext) -> Rendered:
-    token = mint(ctx.secret, ctx.session_id, "generic.secret", kind="record")
+    token = mint(ctx.secret, ctx.session_id, "generic.secret", kind="secret")
     body = f"ML_OPS_TOKEN={token}\n".encode("utf-8")
     return Rendered(200, CONTENT_TYPES["secret"], body)
 
 
 def _render_generic(ctx: RenderContext) -> Rendered:
-    name = base_name(ctx.path) or "index"
-    body = f"name={name}\nnote=internal\n".encode("utf-8")
-    return Rendered(200, CONTENT_TYPES["generic"], body)
+    # Unknown or untyped paths must not serve a catch-all decoy body.
+    return render_denial(ctx.path)
 
 
 def _render_manifest(ctx: RenderContext) -> Rendered:

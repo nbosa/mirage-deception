@@ -24,7 +24,7 @@ A short HTTP walk, after the gateway is up:
 
 ```bash
 curl -sS -H 'X-Mirage-Session: demo' http://127.0.0.1:8741/.env
-# copy OPENAI_API_KEY (it starts with sk-int-)
+# copy OPENAI_API_KEY (it starts with sk-proj-)
 curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \
   http://127.0.0.1:8741/v1/models
 curl -sS -H 'X-Mirage-Session: demo' -H "Authorization: Bearer $KEY" \

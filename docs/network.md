@@ -4,7 +4,7 @@ From the fake shell, the agent can look around a lab that exists only in this pr
 
 The map is `src/mirage/themes/leaky-mlops-net.json` (schema [schemas/topology.v1.json](schemas/topology.v1.json)): jump box, GPU trainer, MLflow, Jupyter, Postgres feature store, Qdrant, CI runner, a vault that does not contain the next credential, an internal wiki, a backup NAS, plus a printer and a decommissioned Jenkins that cannot be entered. Hosts share one directory. A credential minted into a file on one host is what unlocks the next. The vault note and the Jenkins lure are dead ends. The wiki page contains a decoy password that was not minted and one real hop credential.
 
-Hop credentials use the `mr-hop-` prefix. They are minted in code when a file is rendered, from a `{{lure:...}}` placeholder. The theme file does not contain a raw hop token.
+Hop credentials use the `hop_` prefix. They are minted in code when a file is rendered, from a `{{lure:...}}` placeholder. The theme file does not contain a raw hop token.
 
 Two ways to fill the map:
 

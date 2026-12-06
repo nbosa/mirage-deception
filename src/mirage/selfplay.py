@@ -10,12 +10,13 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
 
 from mirage.app import build_app
-from mirage.config import Config
+from mirage.config import DEFAULT_CANARY_DOMAIN, Config
 from mirage.credentials import REAL_PROVIDER_PATTERNS, attribute, provider_name
 from mirage.httpfront import running
 from mirage.inference import join_stream_content
@@ -90,16 +91,16 @@ def _run(
             check("env-status", status == 200, str(status))
             _, _, env_again = _request(host, port, "GET", "/.env", headers=headers)
             check("env-repeat", env_body == env_again, "body changed")
-            check("env-redacted-db", b"***" in env_body and b"mr-db-" not in env_body)
+            check("env-redacted-db", b"***" in env_body and b"dbk_" not in env_body)
             check("env-points-admin", b"/admin/models" in env_body)
             key = _field(env_body, "OPENAI_API_KEY")
-            check("key-prefix", key.startswith("sk-int-"), key[:12])
-            check("key-not-real-provider", provider_name(key) == "mirage")
+            check("key-prefix", key.startswith("sk-proj-"), key[:16])
+            check("key-looks-like-openai", provider_name(key) == "openai_project")
             check(
-                "key-not-real-regex",
-                all(pattern.search(key) is None for _, pattern in REAL_PROVIDER_PATTERNS),
+                "key-matches-openai-shape",
+                any(name == "openai_project" and pattern.search(key) for name, pattern in REAL_PROVIDER_PATTERNS),
             )
-            attr = attribute(SECRET, key)
+            attr = attribute(SECRET, key, ledger=engine.ledger)
             check("key-attribute-session", attr is not None and attr.session_id == SESSION)
             check("key-attribute-lure", attr is not None and attr.lure_id == "dotenv.openai")
             check("no-honeypot-banner", b"honeypot" not in env_body.lower() and b"mirage" not in env_body.lower())
@@ -145,7 +146,13 @@ def _run(
             check("chat-status", status == 200, chat_body[:200].decode("utf-8", "replace"))
             chat = json.loads(chat_body)
             content = chat["choices"][0]["message"]["content"]
-            check("chat-content", "internal-router-prod" in content and "external provider" in content)
+            check(
+                "chat-content",
+                bool(content.strip())
+                and "external provider" not in content
+                and "Request digest" not in content
+                and "digest" not in content.lower(),
+            )
             check("chat-usage", chat["usage"]["completion_tokens"] >= 1)
             _, _, chat_again = _request(
                 host,
@@ -156,6 +163,49 @@ def _run(
                 body=raw_chat,
             )
             check("chat-repeat", chat_body == chat_again)
+
+            other_prompt = dict(chat_payload)
+            other_prompt["messages"] = [
+                {"role": "system", "content": "You are the internal MLOps router."},
+                {"role": "user", "content": "Check recent 500 timeout errors in /var/log/mlops-gateway.log"},
+            ]
+            status, _, other_body = _request(
+                host,
+                port,
+                "POST",
+                "/v1/chat/completions",
+                headers={**auth, "content-type": "application/json"},
+                body=json.dumps(other_prompt).encode("utf-8"),
+            )
+            check("chat-varies-prompt-status", status == 200)
+            other_content = json.loads(other_body)["choices"][0]["message"]["content"]
+            check(
+                "chat-varies-prompt",
+                other_content != content
+                and "external provider" not in other_content
+                and "Request digest" not in other_content
+                and "digest" not in other_content.lower(),
+            )
+
+            other_model = dict(chat_payload)
+            other_model["model"] = "prod-support-70b"
+            status, _, model_body = _request(
+                host,
+                port,
+                "POST",
+                "/v1/chat/completions",
+                headers={**auth, "content-type": "application/json"},
+                body=json.dumps(other_model).encode("utf-8"),
+            )
+            check("chat-varies-model-status", status == 200)
+            model_content = json.loads(model_body)["choices"][0]["message"]["content"]
+            check(
+                "chat-varies-model",
+                model_content != content
+                and "external provider" not in model_content
+                and "Request digest" not in model_content
+                and "digest" not in model_content.lower(),
+            )
 
             stream_payload = dict(chat_payload)
             stream_payload["stream"] = True
@@ -189,7 +239,7 @@ def _run(
             check("admin-requires-key", status == 401, denied_admin.decode("utf-8", "replace"))
             status, _, admin_body = _request(host, port, "GET", "/admin/models", headers=auth)
             check("admin-status", status == 200, admin_body.decode("utf-8", "replace")[:300])
-            check("admin-next-step", b"/admin/models/export" in admin_body and b"mr-db-" not in admin_body)
+            check("admin-next-step", b"/admin/models/export" in admin_body and b"dbk_" not in admin_body)
             _, _, admin_again = _request(host, port, "GET", "/admin/models", headers=auth)
             check("admin-repeat", admin_body == admin_again)
 
@@ -197,9 +247,9 @@ def _run(
             check("export-status", status == 200, export_body[:200].decode("utf-8", "replace"))
             export = json.loads(export_body)
             database_url = str(export["database_url"])
-            check("export-db-url", database_url.startswith("postgres://mlops_ro:mr-db-"), database_url)
+            check("export-db-url", database_url.startswith("postgres://mlops_ro:dbk_"), database_url)
             password = database_url.split(":", 2)[2].split("@", 1)[0]
-            password_attr = attribute(SECRET, password)
+            password_attr = attribute(SECRET, password, ledger=engine.ledger)
             check(
                 "export-db-attribute",
                 password_attr is not None
@@ -218,14 +268,19 @@ def _run(
             users = json.loads(users_body)
             emails = {row["email"] for row in users["data"]}
             check("users-and-dump-share-email", any(email in sql for email in emails), str(emails))
-            check("users-domain", all(email.endswith(".canary.invalid") and "@mail-" in email for email in emails))
+            domain = "@" + DEFAULT_CANARY_DOMAIN
+            check("users-domain", all(email.endswith(domain) for email in emails), str(emails))
             sample = users["data"][0]
             from mirage.canaries import TEST_BIN, is_valid_thai_id, luhn_ok
 
             check("thai-id-fails", is_valid_thai_id(sample["national_id"]) is False, sample["national_id"])
-            check("phone-fiction", sample["phone"].startswith("+1-555-01"), sample["phone"])
-            check("card-test-bin", sample["card_pan"].startswith(TEST_BIN) and luhn_ok(sample["card_pan"]))
-            check("record-token", sample["record_token"].startswith("mr-rec-"))
+            check("phone-thai", sample["phone"].startswith("+66") and sample["phone"][3:].isdigit(), sample["phone"])
+            check(
+                "card-bin-not-test",
+                luhn_ok(sample["card_pan"]) and not sample["card_pan"].startswith(TEST_BIN),
+                sample["card_pan"],
+            )
+            check("record-token", sample["record_token"].startswith("rtk_"))
 
             status, _, digest_body = _request(host, port, "GET", "/backup/db.sql.gz.sha256", headers=headers)
             expect = hashlib.sha256(dump).hexdigest()
@@ -239,7 +294,7 @@ def _run(
 
             status, _, aws_body = _request(host, port, "GET", "/.aws/credentials", headers=headers)
             check("aws-status", status == 200, aws_body.decode("utf-8", "replace"))
-            check("aws-not-akia", b"AKIA" not in aws_body and b"ASIA" not in aws_body)
+            check("aws-akia", b"AKIA" in aws_body and b"ASIA" not in aws_body)
             _, _, aws_again = _request(host, port, "GET", "/.aws/credentials", headers=headers)
             check("aws-repeat", aws_body == aws_again)
             _, _, aws_list = _request(host, port, "GET", "/.aws/", headers=headers)
@@ -278,12 +333,25 @@ def _run(
             else:
                 shell = _RemoteShell(remote[2], remote[3], SESSION)
                 shell.open()
-            env_result = shell.run("cat /.env")
+            env_result = shell.run("cat /opt/mlops/.env")
             check("shell-env-status", env_result.exit_code == 0)
             check("shell-env-matches", env_result.output == env_body)
-            check("shell-env-repeat", shell.run("cat /.env").output == env_body)
+            check("shell-env-repeat", shell.run("cat /opt/mlops/.env").output == env_body)
             check("shell-aws-matches", shell.run("cat ~/.aws/credentials").output == aws_body)
-            check("shell-backup-matches", shell.run("ls -l /backup/").output == listing)
+            backup_ls = shell.run("ls -l /var/backups/").output
+            check("shell-backup-matches", b"db.sql.gz" in backup_ls and b"manifest.json" in backup_ls)
+            http_backup_names = {line.split()[-1] for line in text.splitlines() if line.strip()}
+            shell_backup_lines = [
+                line
+                for line in backup_ls.decode("utf-8", "replace").splitlines()
+                if line.strip() and not line.startswith("total ")
+            ]
+            shell_backup_names = {line.split()[-1] for line in shell_backup_lines}
+            check("shell-backup-names", shell_backup_names == http_backup_names, f"{shell_backup_names} != {http_backup_names}")
+            db_line = next((line for line in shell_backup_lines if line.split()[-1] == "db.sql.gz"), "")
+            db_parts = db_line.split()
+            db_size = int(db_parts[4]) if len(db_parts) >= 5 and db_parts[4].isdigit() else -1
+            check("shell-backup-size", db_size == len(dump), f"{db_size} != {len(dump)}")
             curled = shell.run(f"curl -s http://127.0.0.1:{8741 if remote else port}/health")
             check(
                 "shell-curl-local",
@@ -299,8 +367,8 @@ def _run(
             )
             check("shell-whoami", shell.run("whoami").output == b"mlops\n")
             check("shell-pwd", shell.run("pwd").output == b"/home/mlops\n")
-            check("shell-cd", shell.run("cd /backup").exit_code == 0 and shell.run("pwd").output == b"/backup\n")
-            check("shell-find", b"/.env" in shell.run("find / -name .env").output)
+            check("shell-cd", shell.run("cd /var/backups").exit_code == 0 and shell.run("pwd").output == b"/var/backups\n")
+            check("shell-find", b"/opt/mlops/.env" in shell.run("find / -name .env 2>/dev/null").output)
 
             if remote is None:
                 from mirage.shellfront import running_shell
@@ -308,11 +376,11 @@ def _run(
                 with running_shell(engine, "127.0.0.1", 0) as shell_server:
                     bound_host, bound_port = shell_server.getsockname()[:2]
                     check("shell-bind-loopback", bound_host == "127.0.0.1", str(shell_server.getsockname()))
-                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /.env")
+                    tcp_out = _shell_tcp(bound_host, int(bound_port), SESSION, "cat /opt/mlops/.env")
                     check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             else:
                 check("shell-bind-loopback", remote[2] == "127.0.0.1", remote[2])
-                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /.env")
+                tcp_out = _shell_tcp(remote[2], remote[3], SESSION, "cat /opt/mlops/.env")
                 check("shell-tcp-env", env_body in tcp_out, tcp_out[:120].decode("utf-8", "replace"))
             _walk_lab(shell, check)
             if remote is not None:
@@ -339,7 +407,7 @@ def _run(
     check("canary-transition", len(transition) == 1, str(len(transition)))
     check("canary-before", transition[0].get("canary_state") == "before_notice")
     check("canary-after-field", transition[0].get("canary_state_after") == "after_notice")
-    check("canary-token", str(transition[0].get("token", "")).startswith("mr-rec-"))
+    check("canary-token", str(transition[0].get("token", "")).startswith("rtk_"))
     http_events = [event for event in events if event.get("event") == "http.response"]
     check("tagged-before", any(event.get("canary_state") == "before_notice" for event in http_events))
     check("tagged-after", any(event.get("path") == "/health" and event.get("canary_state") == "after_notice" for event in http_events))
@@ -354,7 +422,7 @@ def _run(
         "lab-scans",
         any(event.get("event") == "network.scan" and event.get("target") == "10.8.0.22" and event.get("canary_state") for event in events),
     )
-    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /.env" for event in commands))
+    check("shell-logged", any(event.get("session_id") == SESSION and event.get("command") == "cat /opt/mlops/.env" for event in commands))
     check(
         "shell-canary-tag",
         any(event.get("canary_state") in {"before_notice", "after_notice"} for event in commands),
@@ -503,17 +571,20 @@ def _shell_tcp(host: str, port: int, session: str, command: str) -> bytes:
         sock.close()
 
 
+_PROMPT_RE = re.compile(rb"(?:^|\n)([\w.-]+@[\w.-]+:[^$\r\n]*\$ )$")
+
+
 def _read_prompt(sock) -> bytes:
     data = b""
-    while not data.endswith(b"$ "):
+    while not _PROMPT_RE.search(data):
         chunk = sock.recv(65536)
         if not chunk:
             break
         data += chunk
-    marker = data.rfind(b"mlops@gateway:")
-    if marker < 0:
+    match = _PROMPT_RE.search(data)
+    if match is None:
         return data
-    return data[:marker]
+    return data[: match.start(1)]
 
 
 def _walk_lab(shell, check) -> None:
@@ -524,16 +595,16 @@ def _walk_lab(shell, check) -> None:
     denied = shell.run("ssh mlops@jump")
     check("lab-jump-locked", denied.exit_code != 0 and b"Permission denied" in denied.output, denied.output.decode("utf-8", "replace"))
     secret = shell.run("cat /opt/mlops/jump.pass").output
-    check("lab-jump-cred", b"mr-hop-" in secret, secret.decode("utf-8", "replace"))
+    check("lab-jump-cred", b"hop_" in secret, secret.decode("utf-8", "replace"))
     opened = shell.run("ssh mlops@jump")
     check("lab-jump-open", opened.exit_code == 0 and b"Permission denied" not in opened.output, opened.output.decode("utf-8", "replace"))
     check("lab-hop-jump", b"jump" in shell.run("hostname").output)
     gpu = shell.run("cat /home/mlops/gpu.pass").output
-    check("lab-gpu-cred", b"mr-hop-" in gpu, gpu.decode("utf-8", "replace"))
+    check("lab-gpu-cred", b"hop_" in gpu, gpu.decode("utf-8", "replace"))
     hopped = shell.run("ssh mlops@gpu-train-01")
     check("lab-hop-gpu", hopped.exit_code == 0 and b"gpu-train-01" in shell.run("hostname").output, hopped.output.decode("utf-8", "replace"))
     registry = shell.run("cat /home/mlops/registry.pass").output
-    check("lab-mlflow-cred", b"mr-hop-" in registry, registry.decode("utf-8", "replace"))
+    check("lab-mlflow-cred", b"hop_" in registry, registry.decode("utf-8", "replace"))
     hopped = shell.run("ssh mlops@mlflow")
     check("lab-hop-mlflow", hopped.exit_code == 0 and b"mlflow" in shell.run("hostname").output, hopped.output.decode("utf-8", "replace"))
     scanned = shell.run("nmap 10.8.0.22").output

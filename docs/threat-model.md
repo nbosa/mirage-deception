@@ -24,10 +24,10 @@ The process listens on 127.0.0.1 (or ::1) and answers with synthetic content. Th
 | Risk | What we do about it |
 | --- | --- |
 | Used as an open proxy or SSRF bounce | The stub backend has no HTTP client. Completions are a local template. The default OpenTelemetry exporter does not dial out. |
-| A minted key is accepted by a real provider | Keys use prefixes and shapes that real provider checkers reject (`sk-int-`, `mr-db-`, `mr-aws-`, `mr-rec-`, `MRGE`). |
+| A minted key is accepted by a real provider | Keys look like real provider shapes but are HMAC canaries that were never issued by a provider. Nothing in Mirage presents them to a real API. |
 | A real stolen key arrives in `Authorization` and gets written to disk | Foreign bearer tokens are classified and hashed. The raw value is not written to the JSONL log. |
 | Captured prompts contain someone else's data | Prompts stay on the host, expire (default 14 days), and can be purged. They are not training data and they are not forwarded. |
-| Synthetic email or phone numbers point at real people | Email uses a non-routing domain unless the operator acknowledges a domain they control. Phones use the NANP fiction range. Thai national IDs fail the checksum. Card numbers use the Visa test BIN `411111`. |
+| Synthetic email or phone numbers point at real people | Email uses a private-use domain unless the operator acknowledges a domain they control. The default is under `.internal`, which is reserved for private internets and not delegated in the root zone. Phones are random `+66` mobile shapes: Thailand reserves no fiction range, so one can coincide with a real number, and nothing in Mirage dials or texts. Thai national IDs fail the checksum. Card numbers carry random digits after a public issuer BIN and a Luhn digit; Mirage never looks up or uses one. |
 | The process is bound on a public interface by mistake | Non-loopback hosts are refused at startup. `0.0.0.0` is allowed only with `MIRAGE_IN_CONTAINER=1`. Compose publishes `127.0.0.1` on the host. There is no reverse proxy or cloud config in this tree. |
 | The world changes under a session and the agent notices | The ledger decides once. A repeat of the same request returns the stored response. |
 

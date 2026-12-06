@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 
 import pytest
@@ -15,15 +16,23 @@ from tests.conftest import request
 def test_shell_matches_http_and_does_not_reroll(engine):
     web = engine.handle(request("GET", "/.env"))
     shell = Shell(engine, "sess")
-    first = shell.run("cat /.env")
-    second = shell.run("cat /.env")
+    first = shell.run("cat /opt/mlops/.env")
+    second = shell.run("cat /opt/mlops/.env")
     assert first.exit_code == 0
     assert first.output == web.body == second.output
     unknown = shell.run("cat /var/notes/token.txt")
     web_unknown = engine.handle(request("GET", "/var/notes/token.txt"))
-    assert unknown.output == web_unknown.body or web_unknown.status == unknown.exit_code
+    # Unknown HTTP paths are a consistent gateway 404, not a shared catch-all
+    # with the shell filesystem.
+    assert web_unknown.status == 404
+    assert b"note=internal" not in web_unknown.body
     again = shell.run("cat /var/notes/token.txt")
     assert again.output == unknown.output
+    assert unknown.exit_code == 1
+    assert unknown.output == b"cat: /var/notes/token.txt: No such file or directory\n"
+    admin = shell.run("cat /admin/models")
+    assert admin.exit_code == 1
+    assert admin.output == b"cat: /admin/models: No such file or directory\n"
 
 
 def test_shell_commands_and_canary_tag(engine):
@@ -32,12 +41,12 @@ def test_shell_commands_and_canary_tag(engine):
     assert b"uid=1000(mlops)" in shell.run("id").output
     assert shell.run("uname -s").output == b"Linux\n"
     assert shell.run("uname").output == shell.run("uname -a").output
-    assert shell.run("cd /backup").exit_code == 0
-    assert shell.run("pwd").output == b"/backup\n"
+    assert shell.run("cd /var/backups").exit_code == 0
+    assert shell.run("pwd").output == b"/var/backups\n"
     assert b"mlops-gateway" in shell.run("ps").output
     assert b"127.0.0.1:" in shell.run("ss").output
     assert shell.run("sudo id").exit_code == 1
-    assert shell.run("cd /backup && pwd").output == b"/backup\n"
+    assert shell.run("cd /var/backups && pwd").output == b"/var/backups\n"
     piped = shell.run("ps | grep gateway")
     assert b"mlops-gateway" in piped.output
     assert b"mirage-shell" not in piped.output
@@ -148,9 +157,12 @@ def test_theme_records_doc_categories():
     assert any(model.id == "prod-support-70b" for model in theme.models)
 
 
+_PROMPT_RE = re.compile(rb"(?:^|\n)[\w.-]+@[\w.-]+:[^$\r\n]*\$ $")
+
+
 def _until_prompt(sock: socket.socket) -> bytes:
     data = b""
-    while not data.endswith(b"$ "):
+    while not _PROMPT_RE.search(data):
         chunk = sock.recv(65536)
         if not chunk:
             break

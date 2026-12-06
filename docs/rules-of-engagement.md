@@ -20,7 +20,7 @@ Do not put a real login page, a real vendor's branding, or a form that collects 
 
 ## No third-party targets
 
-Do not configure the canary domain to a domain you do not control. The default, `canary.invalid`, cannot be a real mailbox. Do not proxy `/v1` at OpenAI, Anthropic, Google, or any other provider. The stub is the backend.
+Do not configure the canary domain to a domain you do not control. The default, `corp.internal`, sits in the `.internal` TLD, which is reserved for private internets and never delegated, so it cannot be a public mailbox. Do not proxy `/v1` at OpenAI, Anthropic, Google, or any other provider. The stub is the backend.
 
 ## Retention of captured prompts
 

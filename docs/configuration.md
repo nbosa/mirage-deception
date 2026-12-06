@@ -22,8 +22,8 @@ The variables you need to start the dashboard, turn on LLM fill, or load a topol
 | `MIRAGE_LEDGER` | `var/ledger.sqlite` | World State Ledger |
 | `MIRAGE_TELEMETRY` | `var/events.jsonl` | JSONL events, including prompts |
 | `MIRAGE_P_SUCCESS` | unset (theme values, default 0.7) | Override every goal. `1` forces rewards, `0` forces denial |
-| `MIRAGE_CANARY_DOMAIN` | `canary.invalid` | Mail domain on synthetic rows |
-| `MIRAGE_CANARY_DOMAIN_I_CONTROL` | unset | Set to `1` to allow a canary domain you operate that is not `.invalid`, `.example`, `.test`, or `.localhost` |
+| `MIRAGE_CANARY_DOMAIN` | `corp.internal` | Mail domain on synthetic rows. `.internal` is reserved for private internets, so the default cannot be a public mailbox |
+| `MIRAGE_CANARY_DOMAIN_I_CONTROL` | unset | Set to `1` to allow a canary domain you operate that is not `.invalid`, `.example`, `.test`, `.localhost`, or `.internal` |
 | `MIRAGE_MAX_TOKENS` | `256` | Cap on stub completions |
 | `MIRAGE_LATENCY` | `off` | `realistic` adds a short local delay on first generation |
 | `MIRAGE_LATENCY_BASE_MS` | `25` when latency is `realistic`, else `0` | Base delay for a new completion |

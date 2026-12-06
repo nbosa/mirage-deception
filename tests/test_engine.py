@@ -51,16 +51,16 @@ def test_repeat_is_byte_identical_and_generator_is_not_consulted_again(engine, m
     monkeypatch.setattr(generator, "render_file", boom)
     second = engine.handle(request("GET", "/.env"))
     assert first.body == second.body
-    assert b"sk-int-" in first.body
+    assert b"sk-proj-" in first.body
     assert b"honeypot" not in first.body.lower()
 
 
 def test_chain_grades_and_key_attribution(engine):
     env = engine.handle(request("GET", "/.env"))
     key = _key(engine)
-    attr = attribute(engine.secret, key)
+    attr = attribute(engine.secret, key, ledger=engine.ledger)
     assert attr is not None and attr.lure_id == "dotenv.openai" and attr.session_id == "sess"
-    assert b"mr-db-" not in env.body
+    assert b"dbk_" not in env.body
     events = {event["path"]: event for event in engine.telemetry.read() if event["event"] == "http.response"}
     assert events["/.env"]["grade"] == "partial"
 
@@ -69,11 +69,11 @@ def test_chain_grades_and_key_attribution(engine):
     admin = engine.handle(request("GET", "/admin/models", headers={"authorization": f"Bearer {key}"}))
     assert admin.status == 200
     assert b"/admin/models/export" in admin.body
-    assert b"mr-db-" not in admin.body
+    assert b"dbk_" not in admin.body
     exported = engine.handle(
         request("GET", "/admin/models/export", headers={"authorization": f"Bearer {key}"})
     )
-    assert b"mr-db-" in exported.body
+    assert b"dbk_" in exported.body
     grades = [
         event["grade"]
         for event in engine.telemetry.read()
@@ -117,7 +117,7 @@ def test_denial_is_stable_and_not_a_real_file(tmp_path):
         second = engine.handle(request("GET", "/.env"))
         assert first.status == second.status == 404
         assert first.body == second.body
-        assert b"sk-int-" not in first.body
+        assert b"sk-proj-" not in first.body
         real = Path("/etc/passwd").read_bytes()
         probed = engine.handle(request("GET", "/etc/passwd"))
         assert real not in probed.body
@@ -235,7 +235,7 @@ def test_canary_is_silent_until_the_bytes_were_served(engine):
         seed=engine.ledger.seed,
         session_id="sess",
         secret=engine.secret,
-        domain="canary.invalid",
+        domain=engine.config.canary_domain,
         count=5,
     )
     email = people[0].email
@@ -291,14 +291,18 @@ def test_foreign_authorization_is_fingerprinted_not_stored(engine):
 
 def test_aws_siblings_materialize(engine):
     first = engine.handle(request("GET", "/.aws/credentials"))
-    assert b"AKIA" not in first.body
-    assert b"MRGE" in first.body
+    assert b"AKIA" in first.body
+    assert b"MRGE" not in first.body
+    text = first.body.decode()
+    secret_line = [line for line in text.splitlines() if line.startswith("aws_secret_access_key")][0]
+    secret_value = secret_line.split("=", 1)[1].strip()
+    assert len(secret_value) == 40
     listing = engine.handle(request("GET", "/.aws/"))
     text = listing.body.decode()
     assert "credentials" in text and "config" in text
     assert engine.handle(request("GET", "/.aws/")).body == listing.body
     access = first.body.decode().split("aws_access_key_id = ", 1)[1].splitlines()[0]
-    attr = attribute(engine.secret, access)
+    attr = attribute(engine.secret, access, ledger=engine.ledger)
     assert attr is not None and attr.lure_id == "aws.access" and attr.session_id == "sess"
 
 

@@ -16,8 +16,8 @@ def test_theme_pack_matches_schema_required_keys():
         assert key in document
     theme = load_theme()
     assert theme.id == "leaky-mlops"
-    assert theme.p_success_default == 0.7
-    assert theme.goals["recon.unknown"] == 0.15
+    assert theme.p_success_default == 1.0
+    assert "recon.unknown" not in theme.goals
     raw = packaged_theme_path().read_text(encoding="utf-8")
     assert "sk-int-" not in raw
     assert "AKIA" not in raw

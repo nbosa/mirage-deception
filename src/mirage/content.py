@@ -15,11 +15,11 @@ import urllib.request
 from dataclasses import dataclass
 
 from mirage.config import Config
+from mirage.credentials import extract_tokens
 
-_MARKERS = ("sk-int-", "mr-db-", "mr-aws-", "mr-hop-", "mr-rec-", "MRGE")
-_B32 = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567abcdefghijklmnopqrstuvwxyz")
-_FOREIGN = ("sk-proj-", "sk-ant-", "sk-svcacct-", "sk_live_", "sk_test_", "AKIA", "ASIA", "ghp_", "github_pat_", "xoxb-", "AIza")
-_EMAIL = re.compile(r"[A-Za-z0-9._+-]+@mail-[a-z0-9]+\.[A-Za-z0-9.-]+")
+_FOREIGN = ("sk-ant-", "sk-svcacct-", "sk_live_", "sk_test_", "ASIA", "ghp_", "github_pat_", "xoxb-", "AIza")
+# The canary domain is configurable, so match the mailbox shape rather than a name.
+_EMAIL = re.compile(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 _SYSTEM = (
     "You fill in honeypot text for an operator-owned lab. "
@@ -113,21 +113,8 @@ def build_content(config: Config) -> TemplateContent | OpenAIContent:
 def required_snippets(template_text: str) -> tuple[str, ...]:
     """Minted credentials and canary emails that must be copied verbatim."""
 
-    found: list[str] = []
-    for prefix in _MARKERS:
-        start = 0
-        while True:
-            index = template_text.find(prefix, start)
-            if index < 0:
-                break
-            end = index + len(prefix)
-            while end < len(template_text) and template_text[end] in _B32:
-                end += 1
-            if end > index + len(prefix):
-                found.append(template_text[index:end])
-            start = end
+    found: list[str] = list(extract_tokens(template_text))
     found.extend(match.group(0) for match in _EMAIL.finditer(template_text))
-    # Preserve order, drop duplicates.
     unique: list[str] = []
     for item in found:
         if item not in unique:
@@ -147,6 +134,11 @@ def validate_content(job: ContentJob, text: str) -> str | None:
     for bad in job.forbidden:
         if bad and bad in clipped:
             return None
+    # Exact-shape tokens (including the 40-char AWS secret) must match the
+    # template set, so the rewriter cannot drop one or invent another. Short
+    # fixture strings in job.required are still enforced by the loop above.
+    if set(extract_tokens(clipped)) != set(extract_tokens(job.template_text)):
+        return None
     for marker in _FOREIGN:
         if marker in clipped and marker not in job.template_text:
             return None

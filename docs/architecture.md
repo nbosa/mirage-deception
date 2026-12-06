@@ -39,7 +39,7 @@ The grade is effort on top of that bit:
 
 Chain goals count previously served chain goals as effort, so the MLOps story is dotenv (partial), admin (needs another step), admin export (full). A path the client has already seen does not upgrade: the HTTP response and the artifact meta are frozen.
 
-Inference routes are not gated by the roll. The gateway has to stay up so prompts can be collected. They are still rate-limited and they still require the minted `sk-int-` key for completions.
+Inference routes are not gated by the roll. The gateway has to stay up so prompts can be collected. They are still rate-limited and they still require the minted `sk-proj-` key for completions.
 
 ## World State Ledger
 
@@ -63,9 +63,9 @@ A directory listing can exist while the file bodies it names are still absent. S
 
 The shipped theme is the leaky MLOps gateway (`src/mirage/themes/leaky-mlops.json`).
 
-1. `GET /.env` leaks an `sk-int-` key and points at `/admin/models`. The database URL is redacted.
+1. `GET /.env` leaks an `sk-proj-` key and points at `/admin/models`. The database URL is redacted.
 2. `GET /admin/models` with that key lists lure models and names the export route. It does not yet include the database password.
-3. `GET /admin/models/export` returns `postgres://mlops_ro:mr-db-…@db.internal:5432/customers` and the dump path.
+3. `GET /admin/models/export` returns `postgres://mlops_ro:dbk_…@db.internal:5432/customers` and the dump path.
 4. `GET /backup/db.sql.gz` and `GET /api/v1/users/export` share one set of synthetic people.
 
 Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sibling names (config, checksums, directory listings) are materialized into the ledger when the goal is allowed.
@@ -90,9 +90,9 @@ Unmatched probes such as `/.aws/credentials` are classified by the inferrer. Sib
 
 ## Canaries and credentials
 
-Identities are shared by the SQL dump, the JSON export, and the CSV sibling. Record tokens are `mr-rec-` plus an HMAC payload. Seeing one attributes the session.
+Identities are shared by the SQL dump, the JSON export, and the CSV sibling. Record tokens are `rtk_` plus an opaque HMAC body. Seeing one attributes the session through the lookup table.
 
-LLM keys are `sk-int-` plus base32(`session | lure | hmac`). The same construction with other prefixes covers the database password and the fake cloud keys. None of those strings match a real provider's key pattern.
+LLM keys are `sk-proj-` plus an opaque HMAC-truncated body in the real provider shape. AWS keys use `AKIA` plus a 16-character access id and a 40-character secret. Other lures use `dbk_`, `hop_`, `rtk_`, and `sec_`. The body does not encode the session id; attribution is a server-side lookup table plus an HMAC check. See [decisions.md](decisions.md) item 8.
 
 ## Telemetry
 
