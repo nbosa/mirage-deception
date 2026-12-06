@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 from mirage.config import DEFAULT_CANARY_DOMAIN
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +44,13 @@ def test_committed_cast_matches_a_live_rerecording():
     assert "mlflow" in played
     assert facts["email"] in played
     assert facts["email"].endswith("@" + DEFAULT_CANARY_DOMAIN)
+
+
+def test_committed_gif_matches_an_agg_render():
+    recorder = _recorder()
+    if recorder._agg_bin() is None:
+        pytest.skip("agg not installed; the committed GIF is rendered with agg")
+    text, _ = recorder.record()
     gif = recorder.render_gif(text)
     assert gif == (ROOT / "docs" / "selfplay.gif").read_bytes()
     assert gif.startswith(b"GIF89a")
